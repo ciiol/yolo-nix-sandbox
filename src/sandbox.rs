@@ -94,18 +94,15 @@ fn gen_subid_content(user: &str, id: u32, count: u32) -> String {
 }
 
 fn detect_direnv(pwd: &Path) -> bool {
-    let Ok(direnv_dir) = env::var("DIRENV_DIR") else {
-        return false;
-    };
+    direnv_loaded_for(pwd, env::var("DIRENV_DIR").ok().as_deref()) && envrc_allowed()
+}
 
-    if direnv_dir != format!("-{}", pwd.display()) {
-        return false;
-    }
+/// Whether direnv in the calling shell has loaded `pwd`'s own .envrc.
+fn direnv_loaded_for(pwd: &Path, direnv_dir: Option<&str>) -> bool {
+    direnv_dir == Some(format!("-{}", pwd.display()).as_str()) && pwd.join(".envrc").is_file()
+}
 
-    if !pwd.join(".envrc").is_file() {
-        return false;
-    }
-
+fn envrc_allowed() -> bool {
     let Ok(output) = std::process::Command::new("direnv")
         .args(["status", "--json"])
         .stderr(Stdio::null())
@@ -895,9 +892,40 @@ mod tests {
         assert_eq!(count1 + count2, count - 1);
     }
 
+    fn project_with_envrc() -> tempfile::TempDir {
+        let tmp = tempfile::tempdir().unwrap();
+        fs::write(tmp.path().join(".envrc"), "").unwrap();
+        tmp
+    }
+
     #[test]
-    fn direnv_not_detected_without_env_var() {
-        assert!(!detect_direnv(Path::new("/nonexistent/path")));
+    fn direnv_loaded_for_project_dir() {
+        let project = project_with_envrc();
+        let direnv_dir = format!("-{}", project.path().display());
+        assert!(direnv_loaded_for(project.path(), Some(&direnv_dir)));
+    }
+
+    #[test]
+    fn direnv_not_loaded_without_direnv_dir() {
+        let project = project_with_envrc();
+        assert!(!direnv_loaded_for(project.path(), None));
+    }
+
+    #[test]
+    fn direnv_not_loaded_for_other_dir() {
+        let project = project_with_envrc();
+        let subdir = project.path().join("sub");
+        fs::create_dir(&subdir).unwrap();
+        fs::write(subdir.join(".envrc"), "").unwrap();
+        let direnv_dir = format!("-{}", project.path().display());
+        assert!(!direnv_loaded_for(&subdir, Some(&direnv_dir)));
+    }
+
+    #[test]
+    fn direnv_not_loaded_without_envrc() {
+        let project = tempfile::tempdir().unwrap();
+        let direnv_dir = format!("-{}", project.path().display());
+        assert!(!direnv_loaded_for(project.path(), Some(&direnv_dir)));
     }
 
     #[test]
