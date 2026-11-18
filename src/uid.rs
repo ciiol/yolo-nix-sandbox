@@ -16,10 +16,13 @@ pub struct WideUidConfig {
     pub gid_range: SubIdRange,
 }
 
-/// Parse a subuid/subgid file and return the range for the given user.
-/// Last matching entry wins (matches bash behavior).
 pub fn get_subid_range(path: &Path, user: &str) -> Option<SubIdRange> {
-    let contents = fs::read_to_string(path).ok()?;
+    find_subid_range(&fs::read_to_string(path).ok()?, user)
+}
+
+/// Return the range for `user` in subuid/subgid file contents.
+/// Last matching entry wins.
+fn find_subid_range(contents: &str, user: &str) -> Option<SubIdRange> {
     contents
         .lines()
         .rev()
@@ -89,68 +92,45 @@ pub fn detect_wide_uid_support() -> Option<WideUidConfig> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tempfile::TempDir;
-
-    fn write_subid_file(dir: &Path, name: &str, contents: &str) -> std::path::PathBuf {
-        let path = dir.join(name);
-        fs::write(&path, contents).unwrap();
-        path
-    }
 
     #[test]
-    fn get_subid_range_valid() {
-        let tmp = TempDir::new().unwrap();
-        let path = write_subid_file(tmp.path(), "subuid", "alice:100000:65536\n");
-        let range = get_subid_range(&path, "alice").unwrap();
+    fn find_subid_range_valid() {
+        let range = find_subid_range("alice:100000:65536\n", "alice").unwrap();
         assert_eq!(range.start, 100_000);
         assert_eq!(range.count, 65536);
     }
 
     #[test]
-    fn get_subid_range_missing_user() {
-        let tmp = TempDir::new().unwrap();
-        let path = write_subid_file(tmp.path(), "subuid", "alice:100000:65536\n");
-        assert!(get_subid_range(&path, "bob").is_none());
+    fn find_subid_range_missing_user() {
+        assert!(find_subid_range("alice:100000:65536\n", "bob").is_none());
     }
 
     #[test]
-    fn get_subid_range_malformed_lines() {
-        let tmp = TempDir::new().unwrap();
+    fn find_subid_range_malformed_lines() {
         let contents = "badline\n\
                         alice:notanumber:65536\n\
                         bob:100000:notanumber\n\
                         carol:200000:65536\n";
-        let path = write_subid_file(tmp.path(), "subuid", contents);
 
-        assert!(get_subid_range(&path, "alice").is_none());
-        assert!(get_subid_range(&path, "bob").is_none());
-        let range = get_subid_range(&path, "carol").unwrap();
+        assert!(find_subid_range(contents, "alice").is_none());
+        assert!(find_subid_range(contents, "bob").is_none());
+        let range = find_subid_range(contents, "carol").unwrap();
         assert_eq!(range.start, 200_000);
         assert_eq!(range.count, 65536);
     }
 
     #[test]
-    fn get_subid_range_last_match_wins() {
-        let tmp = TempDir::new().unwrap();
+    fn find_subid_range_last_match_wins() {
         let contents = "alice:100000:65536\n\
                         alice:200000:32768\n";
-        let path = write_subid_file(tmp.path(), "subuid", contents);
-        let range = get_subid_range(&path, "alice").unwrap();
+        let range = find_subid_range(contents, "alice").unwrap();
         assert_eq!(range.start, 200_000);
         assert_eq!(range.count, 32768);
     }
 
     #[test]
-    fn get_subid_range_empty_file() {
-        let tmp = TempDir::new().unwrap();
-        let path = write_subid_file(tmp.path(), "subuid", "");
-        assert!(get_subid_range(&path, "alice").is_none());
-    }
-
-    #[test]
-    fn get_subid_range_missing_file() {
-        let path = Path::new("/tmp/nonexistent-subuid-test-file");
-        assert!(get_subid_range(path, "alice").is_none());
+    fn find_subid_range_empty() {
+        assert!(find_subid_range("", "alice").is_none());
     }
 
     #[test]

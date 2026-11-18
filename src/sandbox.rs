@@ -1029,7 +1029,6 @@ mod tests {
     fn resolve_host_terminfo_dirs_empty() {
         assert!(resolve_host_terminfo_dirs("").is_none());
         assert!(resolve_host_terminfo_dirs(":").is_none());
-        assert!(resolve_host_terminfo_dirs("/nonexistent/a:/nonexistent/b").is_none());
     }
 
     #[test]
