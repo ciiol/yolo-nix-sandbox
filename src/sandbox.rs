@@ -206,25 +206,54 @@ struct SandboxContext {
     binsh: Option<PathBuf>,
 }
 
+/// Data dir subdirectories bound read-write at these paths under the sandbox home.
+const WRITABLE_STATE_DIRS: [(&str, &str); 9] = [
+    ("claude", ".claude"),
+    ("codex", ".codex"),
+    ("pi", ".pi"),
+    ("ralphex", ".config/ralphex"),
+    ("gh", ".config/gh"),
+    ("revdiff", ".config/revdiff"),
+    ("revmux", ".config/revmux"),
+    ("sops-age", ".config/sops/age"),
+    ("containers", ".local/share/containers"),
+];
+
+/// Creates the persistent state that `persistent_state_mounts` binds from,
+/// keeping whatever already exists.
+fn prepare_data_dir(data_dir: &Path) -> Result<()> {
+    let subdirs = WRITABLE_STATE_DIRS
+        .iter()
+        .map(|(subdir, _)| *subdir)
+        .chain(["git", "ssh"]);
+    for subdir in subdirs {
+        fs::create_dir_all(data_dir.join(subdir))
+            .with_context(|| format!("failed to create data dir: {subdir}"))?;
+    }
+
+    for file in [
+        "ssh/known_hosts",
+        "ssh/allowed_signers",
+        "claude/.claude.json",
+    ] {
+        let path = data_dir.join(file);
+        if !path.exists() {
+            fs::write(&path, "").with_context(|| format!("failed to touch {file}"))?;
+        }
+    }
+
+    Ok(())
+}
+
 fn persistent_state_mounts(home: &str, data_dir: &Path) -> Vec<String> {
     let ssh = data_dir.join("ssh");
     let mut args: Vec<String> = Vec::new();
 
-    for (subdir, target) in [
-        ("claude", format!("{home}/.claude")),
-        ("codex", format!("{home}/.codex")),
-        ("pi", format!("{home}/.pi")),
-        ("ralphex", format!("{home}/.config/ralphex")),
-        ("gh", format!("{home}/.config/gh")),
-        ("revdiff", format!("{home}/.config/revdiff")),
-        ("revmux", format!("{home}/.config/revmux")),
-        ("sops-age", format!("{home}/.config/sops/age")),
-        ("containers", format!("{home}/.local/share/containers")),
-    ] {
+    for (subdir, target) in WRITABLE_STATE_DIRS {
         args.extend([
             "--bind".into(),
             data_dir.join(subdir).display().to_string(),
-            target,
+            format!("{home}/{target}"),
         ]);
     }
 
@@ -417,36 +446,8 @@ pub fn run(command: &[String]) -> Result<ExitStatus> {
         _ => PathBuf::from(&account.home).join(".local/share"),
     };
     let data_dir = data_home.join("yolo");
+    prepare_data_dir(&data_dir)?;
 
-    for subdir in [
-        "claude",
-        "codex",
-        "pi",
-        "ralphex",
-        "gh",
-        "revdiff",
-        "revmux",
-        "sops-age",
-        "containers",
-        "git",
-        "ssh",
-    ] {
-        fs::create_dir_all(data_dir.join(subdir))
-            .with_context(|| format!("failed to create data dir: {subdir}"))?;
-    }
-
-    let ssh_dir = data_dir.join("ssh");
-    for name in ["known_hosts", "allowed_signers"] {
-        let path = ssh_dir.join(name);
-        if !path.exists() {
-            fs::write(&path, "").with_context(|| format!("failed to touch {name}"))?;
-        }
-    }
-
-    let claude_json = data_dir.join("claude/.claude.json");
-    if !claude_json.exists() {
-        fs::write(&claude_json, "").context("failed to touch .claude.json")?;
-    }
     std::os::unix::fs::symlink(".claude/.claude.json", home_dir.join(".claude.json"))
         .context("failed to create .claude.json symlink")?;
 
@@ -668,6 +669,31 @@ mod tests {
             "/tmp/sandbox/data/containers",
             "/home/testuser/.local/share/containers"
         ));
+    }
+
+    #[test]
+    fn prepare_data_dir_creates_every_mount_source() {
+        let data_dir = tempfile::tempdir().unwrap();
+        prepare_data_dir(data_dir.path()).unwrap();
+        let args = persistent_state_mounts("/home/testuser", data_dir.path());
+        for mount in args.chunks(3) {
+            assert!(matches!(mount[0].as_str(), "--bind" | "--ro-bind"));
+            assert!(
+                Path::new(&mount[1]).exists(),
+                "missing mount source {}",
+                mount[1]
+            );
+        }
+    }
+
+    #[test]
+    fn prepare_data_dir_keeps_existing_state() {
+        let data_dir = tempfile::tempdir().unwrap();
+        prepare_data_dir(data_dir.path()).unwrap();
+        let known_hosts = data_dir.path().join("ssh/known_hosts");
+        fs::write(&known_hosts, "host key\n").unwrap();
+        prepare_data_dir(data_dir.path()).unwrap();
+        assert_eq!(fs::read_to_string(&known_hosts).unwrap(), "host key\n");
     }
 
     #[test]
