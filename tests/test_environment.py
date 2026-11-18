@@ -44,9 +44,9 @@ def test_lang_is_utf8(yolo):
     assert result.stdout.strip() == "C.UTF-8"
 
 
-def test_term_matches_host_or_fallback(yolo, sandbox_env):
-    """TERM inside sandbox matches the env passed to yolo, falling back to xterm-256color."""
-    # bash auto-sets TERM=dumb when it's absent from the environment
+def test_term_passthrough(yolo, sandbox_env):
+    """TERM inside the sandbox is the one passed to yolo."""
+    # Without TERM, bash defaults it to dumb and /etc/set-environment exports it
     result = yolo("printenv", "TERM")
     assert result.stdout.strip() == "dumb"
 
