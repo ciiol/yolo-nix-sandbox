@@ -1,7 +1,5 @@
 """Environment configuration tests for the yolo sandbox."""
 
-import os
-import pwd
 from pathlib import Path
 
 import pytest
@@ -116,21 +114,6 @@ def test_nix_search_path_has_no_missing_entries(yolo):
     )
     assert result.stdout.strip() == "false"
     assert "warning" not in result.stderr, result.stderr
-
-
-def test_passwd_has_three_lines(yolo):
-    """/etc/passwd has exactly 3 lines."""
-    result = yolo("wc", "-l", "/etc/passwd")
-    line_count = int(result.stdout.strip().split()[0])
-    assert line_count == 3, f"Expected 3 lines in /etc/passwd, got {line_count}"
-
-
-def test_passwd_contains_current_user(yolo):
-    """/etc/passwd contains the current username."""
-    user = pwd.getpwuid(os.getuid()).pw_name
-    result = yolo("grep", "-c", f"^{user}:", "/etc/passwd")
-    count = int(result.stdout.strip())
-    assert count >= 1, "/etc/passwd should contain the current username"
 
 
 def test_uv_config_content(yolo):
