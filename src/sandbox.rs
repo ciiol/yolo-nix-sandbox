@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::process::{ExitStatus, Stdio};
 
 use anyhow::{Context, Result};
-use nix::unistd::{Uid, User, getgid, getuid};
+use nix::unistd::{Group, User, getgid, getuid};
 
 use crate::bwrap;
 use crate::etc;
@@ -375,31 +375,49 @@ fn build_bwrap_args(
     args
 }
 
+fn current_account() -> Result<etc::Account> {
+    let uid = getuid();
+    let gid = getgid();
+    let user = User::from_uid(uid)
+        .context("failed to look up current user")?
+        .context("current user not found")?;
+    let group = Group::from_gid(gid)
+        .context("failed to look up current group")?
+        .context("current group not found")?;
+    Ok(etc::Account {
+        user: user.name,
+        uid: uid.as_raw(),
+        group: group.name,
+        gid: gid.as_raw(),
+        home: env::var("HOME").context("HOME not set")?,
+    })
+}
+
 pub fn run(command: &[String]) -> Result<ExitStatus> {
     let profile = sandbox_env_path("SANDBOX_PROFILE")?;
     let etc_source = sandbox_env_path("SANDBOX_ETC")?;
     let entrypoint = sandbox_env_path("SANDBOX_ENTRYPOINT")?;
 
-    let uid = getuid().as_raw();
-    let gid = getgid().as_raw();
-    let user = User::from_uid(Uid::from_raw(uid))
-        .context("failed to look up current user")?
-        .context("current user not found")?;
-    let home = env::var("HOME").context("HOME not set")?;
+    let account = current_account()?;
     let pwd = env::current_dir().context("failed to get current directory")?;
 
     let tmpdir = SandboxTempDir::new()?;
 
     let etc_dir = tmpdir.path().join("etc");
     fs::create_dir(&etc_dir).context("failed to create etc dir")?;
-    etc::build_etc(&etc_dir, &etc_source)?;
+    etc::build_etc(
+        &etc_dir,
+        &etc_source,
+        &account,
+        Path::new("/etc/resolv.conf"),
+    )?;
 
     let home_dir = tmpdir.path().join("home");
     fs::create_dir(&home_dir).context("failed to create home dir")?;
 
     let data_home = match env::var("XDG_DATA_HOME") {
         Ok(dir) if !dir.is_empty() => PathBuf::from(dir),
-        _ => PathBuf::from(&home).join(".local/share"),
+        _ => PathBuf::from(&account.home).join(".local/share"),
     };
     let data_dir = data_home.join("yolo");
 
@@ -441,12 +459,12 @@ pub fn run(command: &[String]) -> Result<ExitStatus> {
     if let Some(ref config) = wide_uid_config {
         fs::write(
             etc_dir.join("subuid"),
-            gen_subid_content(&user.name, uid, config.uid_range.count),
+            gen_subid_content(&account.user, account.uid, config.uid_range.count),
         )
         .context("failed to write subuid")?;
         fs::write(
             etc_dir.join("subgid"),
-            gen_subid_content(&user.name, gid, config.gid_range.count),
+            gen_subid_content(&account.user, account.gid, config.gid_range.count),
         )
         .context("failed to write subgid")?;
     }
@@ -457,9 +475,9 @@ pub fn run(command: &[String]) -> Result<ExitStatus> {
     let binsh = sandbox_env_path_optional("SANDBOX_BINSH");
 
     let ctx = SandboxContext {
-        user: user.name,
-        uid,
-        home,
+        user: account.user,
+        uid: account.uid,
+        home: account.home,
         pwd,
         etc_dir,
         home_dir,

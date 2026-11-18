@@ -3,8 +3,16 @@ use std::os::unix::fs as unix_fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 
-use anyhow::{Context, Result};
-use nix::unistd::{Group, User, getgid, getuid};
+use anyhow::Result;
+
+/// The invoking user as written into the sandbox's /etc/passwd and /etc/group.
+pub struct Account {
+    pub user: String,
+    pub uid: u32,
+    pub group: String,
+    pub gid: u32,
+    pub home: String,
+}
 
 fn format_passwd(user: &str, uid: u32, gid: u32, home: &str) -> String {
     format!(
@@ -20,24 +28,6 @@ fn format_group(group: &str, gid: u32) -> String {
          nobody:x:65534:\n\
          {group}:x:{gid}:\n"
     )
-}
-
-pub fn gen_passwd() -> Result<String> {
-    let uid = getuid();
-    let gid = getgid();
-    let user = User::from_uid(uid)
-        .context("failed to look up current user")?
-        .context("current user not found")?;
-    let home = std::env::var("HOME").context("HOME not set")?;
-    Ok(format_passwd(&user.name, uid.as_raw(), gid.as_raw(), &home))
-}
-
-pub fn gen_group() -> Result<String> {
-    let gid = getgid();
-    let group = Group::from_gid(gid)
-        .context("failed to look up current group")?
-        .context("current group not found")?;
-    Ok(format_group(&group.name, gid.as_raw()))
 }
 
 pub fn gen_hosts() -> String {
@@ -88,7 +78,12 @@ fn set_writable_recursive(path: &Path) -> Result<()> {
     Ok(())
 }
 
-pub fn build_etc(etc_dir: &Path, sandbox_etc: &Path) -> Result<()> {
+pub fn build_etc(
+    etc_dir: &Path,
+    sandbox_etc: &Path,
+    account: &Account,
+    host_resolv_conf: &Path,
+) -> Result<()> {
     let src = sandbox_etc.join("etc");
     if src.is_dir() {
         copy_dir_contents(&src, etc_dir);
@@ -99,11 +94,17 @@ pub fn build_etc(etc_dir: &Path, sandbox_etc: &Path) -> Result<()> {
         let _ = fs::remove_file(etc_dir.join(name));
     }
 
-    fs::write(etc_dir.join("passwd"), gen_passwd()?)?;
-    fs::write(etc_dir.join("group"), gen_group()?)?;
+    fs::write(
+        etc_dir.join("passwd"),
+        format_passwd(&account.user, account.uid, account.gid, &account.home),
+    )?;
+    fs::write(
+        etc_dir.join("group"),
+        format_group(&account.group, account.gid),
+    )?;
     fs::write(etc_dir.join("hosts"), gen_hosts())?;
     // Best-effort: host may not have resolv.conf (e.g. in nix build sandbox)
-    let _ = fs::copy("/etc/resolv.conf", etc_dir.join("resolv.conf"));
+    let _ = fs::copy(host_resolv_conf, etc_dir.join("resolv.conf"));
 
     let _ = fs::remove_file(etc_dir.join("subuid"));
     let _ = fs::remove_file(etc_dir.join("subgid"));
@@ -115,6 +116,16 @@ pub fn build_etc(etc_dir: &Path, sandbox_etc: &Path) -> Result<()> {
 mod tests {
     use super::*;
     use tempfile::TempDir;
+
+    fn test_account() -> Account {
+        Account {
+            user: "testuser".into(),
+            uid: 1000,
+            group: "testgroup".into(),
+            gid: 100,
+            home: "/home/testuser".into(),
+        }
+    }
 
     #[test]
     fn format_passwd_output() {
@@ -152,24 +163,6 @@ mod tests {
     }
 
     #[test]
-    fn gen_passwd_succeeds() {
-        let result = gen_passwd().unwrap();
-        assert!(result.starts_with("root:x:0:0:root:/root:/bin/bash\n"));
-        assert!(result.contains("nobody:x:65534:65534:Nobody:/:/nope\n"));
-        assert_eq!(result.lines().count(), 3);
-        let last_line = result.lines().last().unwrap();
-        assert!(last_line.ends_with(":/bin/bash"));
-    }
-
-    #[test]
-    fn gen_group_succeeds() {
-        let result = gen_group().unwrap();
-        assert!(result.starts_with("root:x:0:\n"));
-        assert!(result.contains("nobody:x:65534:\n"));
-        assert_eq!(result.lines().count(), 3);
-    }
-
-    #[test]
     fn build_etc_with_mock_sandbox() {
         let tmp = TempDir::new().unwrap();
         let sandbox_etc = tmp.path().join("sandbox");
@@ -181,23 +174,31 @@ mod tests {
         fs::write(sandbox_etc_inner.join("subgid"), "user:100000:65536").unwrap();
         unix_fs::symlink("/nix/store/fake-path", sandbox_etc_inner.join("linked")).unwrap();
 
+        let host_resolv_conf = tmp.path().join("host-resolv.conf");
+        fs::write(&host_resolv_conf, "nameserver 192.0.2.1\n").unwrap();
+
         let etc_dir = tmp.path().join("etc");
         fs::create_dir(&etc_dir).unwrap();
 
-        build_etc(&etc_dir, &sandbox_etc).unwrap();
+        build_etc(&etc_dir, &sandbox_etc, &test_account(), &host_resolv_conf).unwrap();
 
         let passwd = fs::read_to_string(etc_dir.join("passwd")).unwrap();
         assert!(passwd.starts_with("root:x:0:0:"));
         assert!(passwd.contains("nobody:x:65534:"));
+        assert!(passwd.contains("testuser:x:1000:100:testuser:/home/testuser:/bin/bash\n"));
 
         let group = fs::read_to_string(etc_dir.join("group")).unwrap();
         assert!(group.starts_with("root:x:0:"));
         assert!(group.contains("nobody:x:65534:"));
+        assert!(group.contains("testgroup:x:100:\n"));
 
         let hosts = fs::read_to_string(etc_dir.join("hosts")).unwrap();
         assert_eq!(hosts, "127.0.0.1 localhost\n::1 localhost\n");
 
-        // resolv.conf only present if host has /etc/resolv.conf
+        assert_eq!(
+            fs::read_to_string(etc_dir.join("resolv.conf")).unwrap(),
+            "nameserver 192.0.2.1\n"
+        );
 
         assert!(!etc_dir.join("subuid").exists());
         assert!(!etc_dir.join("subgid").exists());
@@ -215,10 +216,11 @@ mod tests {
     fn build_etc_without_sandbox_dir() {
         let tmp = TempDir::new().unwrap();
         let sandbox_etc = tmp.path().join("nonexistent");
+        let host_resolv_conf = tmp.path().join("no-resolv.conf");
         let etc_dir = tmp.path().join("etc");
         fs::create_dir(&etc_dir).unwrap();
 
-        build_etc(&etc_dir, &sandbox_etc).unwrap();
+        build_etc(&etc_dir, &sandbox_etc, &test_account(), &host_resolv_conf).unwrap();
 
         assert!(etc_dir.join("passwd").exists());
         assert!(etc_dir.join("group").exists());
@@ -234,11 +236,13 @@ mod tests {
 
         fs::write(sandbox_etc_inner.join("passwd"), "stale").unwrap();
         fs::write(sandbox_etc_inner.join("hosts"), "stale").unwrap();
+        fs::write(sandbox_etc_inner.join("resolv.conf"), "stale").unwrap();
+        let host_resolv_conf = tmp.path().join("no-resolv.conf");
 
         let etc_dir = tmp.path().join("etc");
         fs::create_dir(&etc_dir).unwrap();
 
-        build_etc(&etc_dir, &sandbox_etc).unwrap();
+        build_etc(&etc_dir, &sandbox_etc, &test_account(), &host_resolv_conf).unwrap();
 
         let passwd = fs::read_to_string(etc_dir.join("passwd")).unwrap();
         assert!(passwd.starts_with("root:x:0:0:"));
@@ -246,5 +250,7 @@ mod tests {
 
         let hosts = fs::read_to_string(etc_dir.join("hosts")).unwrap();
         assert_eq!(hosts, "127.0.0.1 localhost\n::1 localhost\n");
+
+        assert!(!etc_dir.join("resolv.conf").exists());
     }
 }
