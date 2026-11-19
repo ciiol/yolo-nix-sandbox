@@ -4,7 +4,7 @@
   fetchFromGitHub,
 }:
 let
-  version = "0.2.7";
+  version = "0.2.8";
 in
 buildGoModule {
   pname = "revmux";
@@ -14,24 +14,20 @@ buildGoModule {
     owner = "umputun";
     repo = "revmux";
     tag = "v${version}";
-    hash = "sha256-MO+N0KPO30fBBTnr7F1G/fXdPI/2pjtCRR0uevgW05A=";
+    hash = "sha256-dUJSs8DaTgBBEpykhZbN6XX9+3DFwxvhqNShWMSvf7A=";
   };
 
   vendorHash = null;
 
   doCheck = false;
 
-  subPackages = [ "app" ];
+  subPackages = [ "app/revmux" ];
 
   ldflags = [
     "-s"
     "-w"
     "-X main.revision=v${version}"
   ];
-
-  postInstall = ''
-    mv $out/bin/app $out/bin/revmux
-  '';
 
   meta = {
     description = "Supervised multi-agent code review with parallel claude and codex subprocesses";
