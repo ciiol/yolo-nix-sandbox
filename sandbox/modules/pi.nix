@@ -40,8 +40,8 @@ in
       type = lib.types.bool;
       default = false;
       description = ''
-        Disable pi's startup network operations — update checks, package-update
-        checks, and install/update telemetry (sets PI_OFFLINE=1).
+        Sets PI_OFFLINE=1, which turns off pi's automatic network activity,
+        such as update checks and model catalog refreshes.
         Does not affect pi's normal model/API traffic.
       '';
     };

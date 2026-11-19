@@ -39,7 +39,7 @@ def test_locale_archive_set(yolo):
 
 
 def test_lang_is_utf8(yolo):
-    """$LANG equals C.UTF-8 (set by i18n.defaultLocale in sandbox.nix via set-environment)."""
+    """$LANG is C.UTF-8, from i18n.defaultLocale in sandbox/configuration.nix."""
     result = yolo("printenv", "LANG")
     assert result.stdout.strip() == "C.UTF-8"
 
@@ -56,7 +56,7 @@ def test_term_passthrough(yolo, sandbox_env):
 
 
 @pytest.mark.parametrize("var", ["COLORTERM", "TERM_PROGRAM", "TERM_PROGRAM_VERSION"])
-def test_optional_terminal_var_matches_host(yolo, sandbox_env, var):
+def test_optional_terminal_var_passthrough(yolo, sandbox_env, var):
     """Optional terminal env vars are passed through when set, absent when not."""
     result = yolo("printenv", var, check=False)
     assert result.returncode != 0, f"Sandbox {var} should be unset with default sandbox_env"
@@ -77,7 +77,7 @@ def test_pi_skips_version_check_by_default(yolo):
 
 
 def test_shell_is_bash(yolo):
-    """$SHELL points to bash (set via environment.variables in sandbox.nix)."""
+    """$SHELL points to bash (set via environment.variables in sandbox/configuration.nix)."""
     result = yolo("printenv", "SHELL")
     assert result.stdout.strip().endswith("/bash")
 

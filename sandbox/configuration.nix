@@ -27,11 +27,11 @@
       nix-direnv.enable = true;
     };
     less.enable = true;
-    # systemd-ssh-proxy (on by default) makes ssh Include a /nix/store config
-    # file owned by host root. In the bwrap userns that uid maps to the
-    # unmapped overflow uid, so OpenSSH's strict-permission check fails fatally
-    # and aborts every connection. The proxy only reaches local VMs/containers,
-    # which don't exist here, so drop the Include entirely.
+    # systemd-ssh-proxy makes ssh Include a config file from /nix/store. Its
+    # owner, host root, is unmapped in the sandbox's user namespace and shows
+    # as the overflow UID, so OpenSSH's ownership check fails and aborts every
+    # connection. The proxy only reaches local VMs and containers, which don't
+    # exist here.
     ssh.systemd-ssh-proxy.enable = false;
   };
 
@@ -53,7 +53,6 @@
       };
 
     systemPackages = with pkgs; [
-      # Core
       coreutils
       pkgsStatic.busybox
       bashInteractive
@@ -63,57 +62,33 @@
       nix
       cacert
       curl
-
-      # Search & navigation
       ripgrep
       fd
       tree
       which
       file
       fzf
-
-      # Text & data processing
       jq
       gawk
       diffutils
       gnupatch
-
-      # GitHub & collaboration
       gh
       openssh
-
-      # Security & encryption
       age
       sops
-
-      # Archives & compression
       gnutar
       gzip
       xz
       zip
       unzip
-
-      # Build tools
       gnumake
-
-      # System inspection
       procps
-
-      # Network
       wget
       dnsutils
-
-      # Database clients
       sqlite
       postgresql
-
-      # Containers
       podman-compose
-
-      # Package management
       uv
-
-      # Python (scientific/data)
       (python3.withPackages (
         ps: with ps; [
           numpy

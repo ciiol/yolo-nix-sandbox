@@ -24,7 +24,7 @@ def _get_subid_count(path, user):
 
 
 def _host_has_wide_uid():
-    """Check if the host has wide-UID support, matching has_wide_uid_support() in yolo.bash."""
+    """Check if the host has wide-UID support, matching `uid::detect_wide_uid_support`."""
     user = pwd.getpwuid(os.getuid()).pw_name
     uid = os.getuid()
     gid = os.getgid()
@@ -133,7 +133,7 @@ def yolo_cmd(yolo_bin, project_path, sandbox_env):
 
 @pytest.fixture
 def direnv(project_path, sandbox_env):
-    """Run ``direnv allow/deny .`` using the sandbox_env's XDG_DATA_HOME. Creates dummy .envrc.
+    """Run ``direnv allow/deny .`` using the sandbox_env's HOME. Creates dummy .envrc.
 
     Only handles filesystem setup (the allow database). Tests are responsible
     for adding DIRENV_DIR to the env they pass to yolo.

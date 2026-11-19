@@ -61,15 +61,14 @@ fn build_wide_uid_command(bwrap_args: &[String]) -> Command {
     cmd
 }
 
-/// Run bwrap in simple mode (no user namespace UID mapping).
+/// Run bwrap with only the invoking user's own IDs mapped.
 pub fn run_simple(bwrap_args: &[String]) -> Result<ExitStatus> {
     build_simple_command(bwrap_args)
         .status()
         .context("failed to execute bwrap")
 }
 
-/// RAII guard for wide-UID bwrap cleanup.
-/// On drop: closes block fd, kills bwrap, waits for exit.
+/// Kills bwrap if setup fails before it is unblocked.
 struct BwrapGuard {
     child: Option<Child>,
     block_fd: Option<File>,
@@ -83,7 +82,6 @@ impl BwrapGuard {
         }
     }
 
-    /// Unblock bwrap by writing to the block fd, then wait for exit.
     fn unblock_and_wait(&mut self) -> Result<ExitStatus> {
         if let Some(mut fd) = self.block_fd.take() {
             writeln!(fd).context("failed to unblock bwrap")?;
@@ -127,27 +125,26 @@ pub fn run_wide_uid(
     mkfifo(&info_fifo, fifo_mode).context("failed to create info FIFO")?;
     mkfifo(&block_fifo, fifo_mode).context("failed to create block FIFO")?;
 
-    // Open block FIFO read-write so the child's read-open doesn't block
+    // A read-only open of a FIFO blocks until it has a writer; on Linux a
+    // read-write open never blocks. Each FIFO is opened read-write first so
+    // the read-only opens below return at once.
     let block_fd = OpenOptions::new()
         .read(true)
         .write(true)
         .open(&block_fifo)
         .context("failed to open block FIFO")?;
 
-    // Open info FIFO read-write for non-blocking open, used as write end for child
     let info_rw = OpenOptions::new()
         .read(true)
         .write(true)
         .open(&info_fifo)
         .context("failed to open info FIFO")?;
 
-    // Separate read-only fd for parent to read child PID
     let mut info_read = OpenOptions::new()
         .read(true)
         .open(&info_fifo)
         .context("failed to open info FIFO for reading")?;
 
-    // Read-only fd for child's userns-block-fd
     let block_read = OpenOptions::new()
         .read(true)
         .open(&block_fifo)
@@ -176,7 +173,8 @@ pub fn run_wide_uid(
 
     let mut guard = BwrapGuard::new(child, block_fd);
 
-    // bwrap writes multi-line JSON to info-fd, so read until EOF
+    // bwrap writes multi-line JSON to info-fd and closes it before waiting on
+    // userns-block-fd, so read to EOF.
     let mut info_json = String::new();
     info_read
         .read_to_string(&mut info_json)

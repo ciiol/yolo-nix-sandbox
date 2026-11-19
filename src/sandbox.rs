@@ -31,9 +31,9 @@ fn sandbox_env_path_optional(name: &str) -> Option<PathBuf> {
     parse_optional_env_path(env::var(name).ok())
 }
 
-/// RAII temp directory matching the bash EXIT trap: chmod -R u+rwx then rm -rf.
-/// bwrap may create files with restricted permissions inside the sandbox,
-/// so we must fix permissions before removal.
+/// Holds the sandbox's /etc and home. Processes in the sandbox can leave
+/// directories without owner write permission, which `remove_dir_all`
+/// cannot empty, so drop restores owner permissions first.
 struct SandboxTempDir {
     path: PathBuf,
 }
@@ -80,9 +80,10 @@ impl Drop for SandboxTempDir {
     }
 }
 
-/// Generate /etc/subuid or /etc/subgid content for wide-UID mode.
-/// Splits around the real id: [1..id) and [id+1..count)
-/// ID 0 is excluded (kernel rejects nested `uid_map` writes referencing parent-namespace UID 0).
+/// Generate the sandbox's /etc/subuid or /etc/subgid: every ID that
+/// `bwrap::id_map_args` maps into the sandbox except 0 and `id` itself.
+/// A nested `uid_map` that maps parent-namespace UID 0 requires
+/// `CAP_SETFCAP`, which the sandbox does not grant.
 /// Requires id >= 2 and count > id (enforced by `is_valid_wide_uid`).
 fn gen_subid_content(user: &str, id: u32, count: u32) -> String {
     debug_assert!(id >= 2, "gen_subid_content requires id >= 2, got {id}");
@@ -119,6 +120,7 @@ fn envrc_allowed() -> bool {
         return false;
     };
 
+    // direnv's AllowStatus: 0 allowed, 1 not allowed, 2 denied.
     json.pointer("/state/foundRC/allowed")
         .and_then(serde_json::Value::as_i64)
         .is_some_and(|v| v == 0)
@@ -164,10 +166,9 @@ fn collect_terminal_vars() -> Vec<(String, String)> {
     vars
 }
 
-/// Resolves a colon-separated list of terminfo directories to their canonical
-/// `/nix/store` paths. Entries that fail to canonicalize (broken symlinks,
-/// missing dirs) are silently skipped. Duplicate canonical targets are kept
-/// only once, in first-seen order. Returns `None` if no entries survive.
+/// Host entries are usually profile symlinks that resolve differently or not
+/// at all inside the sandbox; their canonical targets in /nix/store are
+/// visible there. Returns `None` if no entry resolves.
 ///
 /// The result is intended to be passed into the sandbox under
 /// `YOLO_HOST_TERMINFO_DIRS` and merged back into `TERMINFO_DIRS` from
@@ -191,7 +192,6 @@ fn resolve_host_terminfo_dirs(raw: &str) -> Option<String> {
     }
 }
 
-/// Parameters for bwrap argument construction, extracted for testability.
 struct SandboxContext {
     user: String,
     uid: u32,

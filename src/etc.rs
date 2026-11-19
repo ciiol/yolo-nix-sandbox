@@ -34,8 +34,7 @@ pub fn gen_hosts() -> String {
     "127.0.0.1 localhost\n::1 localhost\n".to_string()
 }
 
-/// Best-effort recursive copy: continues past individual file errors
-/// to match `cp -a ... 2>/dev/null || true` behavior from the bash version.
+/// Best-effort: skips entries it cannot copy.
 fn copy_dir_contents(src: &Path, dst: &Path) {
     let Ok(entries) = fs::read_dir(src) else {
         return;
@@ -103,7 +102,7 @@ pub fn build_etc(
         format_group(&account.group, account.gid),
     )?;
     fs::write(etc_dir.join("hosts"), gen_hosts())?;
-    // Best-effort: host may not have resolv.conf (e.g. in nix build sandbox)
+    // Best-effort: the host may have no /etc/resolv.conf.
     let _ = fs::copy(host_resolv_conf, etc_dir.join("resolv.conf"));
 
     let _ = fs::remove_file(etc_dir.join("subuid"));

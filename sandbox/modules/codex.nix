@@ -1,8 +1,8 @@
 { pkgs, ... }:
 let
-  # Codex v0.115.0+ uses bwrap internally, which rejects non-zero ambient caps.
-  # In wide-UID mode yolo grants CAP_SETUID/CAP_SETGID inside the sandbox,
-  # so we must clear them before codex spawns its own bwrap.
+  # Codex uses bwrap internally, which aborts if a non-root caller holds any
+  # capabilities. In wide-UID mode every sandbox process has ambient
+  # CAP_SETUID/CAP_SETGID.
   codex-wrapped = pkgs.writeShellApplication {
     name = "codex";
     text = ''

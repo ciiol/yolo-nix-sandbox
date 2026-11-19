@@ -84,7 +84,6 @@ def test_pid_namespace_isolated(yolo):
 
 def test_sigwinch_delivered(yolo_bin, sandbox_env):
     """SIGWINCH sent from the host reaches the sandbox process."""
-    # The script traps SIGWINCH, signals readiness, then waits for the signal.
     script = (
         "trap 'echo SIGWINCH_RECEIVED; exit 0' WINCH; echo READY; while true; do sleep 0.1; done"
     )
@@ -139,19 +138,16 @@ def test_no_cap_sys_admin(yolo):
 
 def test_tiocsctty_rejected(yolo):
     """TIOCSCTTY ioctl fails inside the sandbox (cannot steal controlling terminal)."""
-    # TIOCSCTTY = 0x540E on Linux.
-    # When run under pipes (no real PTY), /dev/tty won't exist — that also
-    # prevents TIOCSCTTY, so we accept both outcomes as "rejected".
     script = "\n".join(
         [
-            "import fcntl, os, sys",
+            "import fcntl, os, sys, termios",
             "try:",
             "    fd = os.open('/dev/tty', os.O_RDWR)",
             "except OSError:",
             "    print('NO_TTY')",
             "    sys.exit(0)",
             "try:",
-            "    fcntl.ioctl(fd, 0x540E, 0)",
+            "    fcntl.ioctl(fd, termios.TIOCSCTTY, 0)",
             "    print('ALLOWED')",
             "    sys.exit(1)",
             "except OSError:",
