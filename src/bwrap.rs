@@ -39,18 +39,23 @@ fn id_map_args(child_pid: u32, id: u32, range: &SubIdRange) -> Vec<String> {
     ]
 }
 
-fn build_simple_command(bwrap_args: &[String]) -> Command {
+/// bwrap aborts if a non-root caller holds any capabilities. A yolo started
+/// inside a wide-UID sandbox has ambient `CAP_SETUID`/`CAP_SETGID`, which its
+/// newuidmap calls need, so they are dropped for bwrap alone.
+fn bwrap_command() -> Command {
     let mut cmd = Command::new("setpriv");
-    cmd.args(["--ambient-caps", "-all", "--"]);
-    cmd.arg("bwrap");
+    cmd.args(["--ambient-caps", "-all", "--", "bwrap"]);
+    cmd
+}
+
+fn build_simple_command(bwrap_args: &[String]) -> Command {
+    let mut cmd = bwrap_command();
     cmd.args(bwrap_args);
     cmd
 }
 
 fn build_wide_uid_command(bwrap_args: &[String]) -> Command {
-    let mut cmd = Command::new("setpriv");
-    cmd.args(["--ambient-caps", "-all", "--"]);
-    cmd.arg("bwrap");
+    let mut cmd = bwrap_command();
     cmd.args(["--info-fd", "3", "--userns-block-fd", "4"]);
     cmd.args(bwrap_args);
     cmd
