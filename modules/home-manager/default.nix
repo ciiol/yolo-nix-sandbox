@@ -6,6 +6,7 @@ in
   imports = [
     ./host/git.nix
     ./host/nix.nix
+    ./host/time-zone.nix
   ];
 
   options.programs.yolo = {
