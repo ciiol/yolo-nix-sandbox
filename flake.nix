@@ -70,21 +70,10 @@
           );
           mkYolo =
             {
-              hostConfig ? null,
-              hostGit ? null,
+              modules ? [ ],
             }:
             let
-              inherit
-                (import ./sandbox {
-                  inherit
-                    nixpkgs
-                    system
-                    hostConfig
-                    hostGit
-                    ;
-                })
-                env
-                ;
+              inherit (import ./sandbox { inherit nixpkgs system modules; }) env;
             in
             pkgs.runCommand "yolo-${yolo-unwrapped.version}"
               {
@@ -121,6 +110,13 @@
       );
     in
     {
+      lib.mkYolo =
+        {
+          system,
+          modules ? [ ],
+        }:
+        perSystem.${system}.mkYolo { inherit modules; };
+
       packages = forAllSystems (system: {
         default = perSystem.${system}.mkYolo { };
       });
@@ -178,14 +174,12 @@
           lib,
           pkgs,
           ...
-        }@args:
+        }:
         {
-          imports = [ ./modules/home-manager.nix ];
+          imports = [ ./modules/home-manager ];
           programs.yolo.package = lib.mkDefault (
             perSystem.${pkgs.stdenv.hostPlatform.system}.mkYolo {
-              # Only Home Manager running as a NixOS module passes osConfig; standalone HM has none.
-              hostConfig = args.osConfig or null;
-              hostGit = config.programs.yolo.git;
+              inherit (config.programs.yolo) modules;
             }
           );
         };

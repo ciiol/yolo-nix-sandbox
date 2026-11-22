@@ -1,8 +1,7 @@
 {
   nixpkgs,
   system,
-  hostConfig ? null,
-  hostGit ? null,
+  modules ? [ ],
 }:
 let
   pkgs = nixpkgs.legacyPackages.${system};
@@ -15,7 +14,6 @@ let
     revmux-plugin = final.callPackage ./pkgs/revmux-plugin.nix { };
   };
   nixos = nixpkgs.lib.nixosSystem {
-    specialArgs = { inherit hostConfig hostGit; };
     modules = [
       {
         nixpkgs.hostPlatform = system;
@@ -27,9 +25,9 @@ let
       ./modules/ralphex.nix
       ./modules/revdiff.nix
       ./modules/revmux.nix
-      ./modules/host.nix
       ./configuration.nix
-    ];
+    ]
+    ++ modules;
   };
   entrypoint = pkgs.writeShellApplication {
     name = "sandbox-entrypoint";
