@@ -1,6 +1,7 @@
 mod bwrap;
 mod cli;
 mod etc;
+mod mounts;
 mod sandbox;
 mod uid;
 
@@ -11,9 +12,10 @@ use cli::Cli;
 
 fn main() {
     let cli = Cli::parse();
+    let requested_mounts = cli.mounts();
     let command = cli.command.resolve();
 
-    let status = match sandbox::run(&command) {
+    let status = match sandbox::run(&requested_mounts, &command) {
         Ok(s) => s,
         Err(e) => {
             eprintln!("yolo: {e:#}");

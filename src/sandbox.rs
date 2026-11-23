@@ -11,6 +11,7 @@ use nix::unistd::{Group, User, getgid, getuid};
 
 use crate::bwrap;
 use crate::etc;
+use crate::mounts::{self, ExtraMount, MountType};
 use crate::uid;
 
 fn parse_required_env_path(name: &str, value: Option<OsString>) -> Result<PathBuf> {
@@ -127,11 +128,6 @@ fn envrc_allowed() -> bool {
     json.pointer("/state/foundRC/allowed")
         .and_then(serde_json::Value::as_i64)
         .is_some_and(|v| v == 0)
-}
-
-enum MountType {
-    RoBind,
-    DevBind,
 }
 
 fn detect_optional_mounts() -> Vec<(MountType, &'static str)> {
@@ -279,9 +275,15 @@ fn persistent_state_mounts(home: &Path, data_dir: &Path) -> Vec<OsString> {
     args
 }
 
+fn bind_in_place(kind: MountType, path: impl AsRef<OsStr>) -> [OsString; 3] {
+    let path = path.as_ref();
+    [kind.bwrap_flag().into(), path.into(), path.into()]
+}
+
 fn build_bwrap_args(
     ctx: &SandboxContext,
     optional_mounts: &[(MountType, &str)],
+    extra_mounts: &[ExtraMount],
     terminal_vars: &[(String, OsString)],
     wide_uid: bool,
     use_direnv: bool,
@@ -319,11 +321,7 @@ fn build_bwrap_args(
     ]);
 
     for (mount_type, path) in optional_mounts {
-        let flag = match mount_type {
-            MountType::RoBind => "--ro-bind",
-            MountType::DevBind => "--dev-bind",
-        };
-        args.extend([flag.into(), (*path).into(), (*path).into()]);
+        args.extend(bind_in_place(*mount_type, path));
     }
 
     args.extend([
@@ -331,10 +329,13 @@ fn build_bwrap_args(
         "/tmp".into(),
         "--tmpfs".into(),
         "/var/tmp".into(),
-        "--bind".into(),
-        pwd.into(),
-        pwd.into(),
     ]);
+
+    for mount in extra_mounts {
+        args.extend(bind_in_place(mount.kind, &mount.path));
+    }
+
+    args.extend(["--bind".into(), pwd.into(), pwd.into()]);
 
     args.extend(persistent_state_mounts(home, &ctx.data_dir));
 
@@ -412,13 +413,14 @@ fn current_account() -> Result<etc::Account> {
     })
 }
 
-pub fn run(command: &[OsString]) -> Result<ExitStatus> {
+pub fn run(requested_mounts: &[(MountType, PathBuf)], command: &[OsString]) -> Result<ExitStatus> {
     let profile = sandbox_env_path("SANDBOX_PROFILE")?;
     let etc_source = sandbox_env_path("SANDBOX_ETC")?;
     let entrypoint = sandbox_env_path("SANDBOX_ENTRYPOINT")?;
 
     let account = current_account()?;
     let pwd = env::current_dir().context("failed to get current directory")?;
+    let extra_mounts = mounts::resolve(&pwd, requested_mounts)?;
 
     let tmpdir = SandboxTempDir::new()?;
 
@@ -482,6 +484,7 @@ pub fn run(command: &[OsString]) -> Result<ExitStatus> {
     let bwrap_args = build_bwrap_args(
         &ctx,
         &optional_mounts,
+        &extra_mounts,
         &terminal_vars,
         wide_uid_config.is_some(),
         use_direnv,
@@ -516,7 +519,7 @@ mod tests {
     }
 
     fn default_args(ctx: &SandboxContext) -> Vec<OsString> {
-        build_bwrap_args(ctx, &[], &[], false, false, &["bash".into()])
+        build_bwrap_args(ctx, &[], &[], &[], false, false, &["bash".into()])
     }
 
     fn has_triple(
@@ -760,7 +763,7 @@ mod tests {
                 "/nix/store/aaa-share-terminfo:/nix/store/bbb-share-terminfo".into(),
             ),
         ];
-        let args = build_bwrap_args(&ctx, &[], &term_vars, false, false, &["bash".into()]);
+        let args = build_bwrap_args(&ctx, &[], &[], &term_vars, false, false, &["bash".into()]);
         assert!(args.contains(&"--clearenv".into()));
         assert!(has_triple(&args, "--setenv", "HOME", "/home/testuser"));
         assert!(has_triple(&args, "--setenv", "USER", "testuser"));
@@ -783,7 +786,7 @@ mod tests {
     fn bwrap_args_no_terminfo_dirs() {
         let ctx = test_ctx();
         let term_vars = vec![("TERM".into(), "xterm-256color".into())];
-        let args = build_bwrap_args(&ctx, &[], &term_vars, false, false, &["bash".into()]);
+        let args = build_bwrap_args(&ctx, &[], &[], &term_vars, false, false, &["bash".into()]);
         assert!(has_triple(&args, "--setenv", "TERM", "xterm-256color"));
         assert!(!args.iter().any(|a| a == "YOLO_HOST_TERMINFO_DIRS"));
     }
@@ -802,7 +805,7 @@ mod tests {
     #[test]
     fn bwrap_args_wide_uid_flags() {
         let ctx = test_ctx();
-        let args = build_bwrap_args(&ctx, &[], &[], true, false, &["bash".into()]);
+        let args = build_bwrap_args(&ctx, &[], &[], &[], true, false, &["bash".into()]);
         assert!(args.contains(&"--unshare-user".into()));
         assert!(has_pair(&args, "--cap-add", "CAP_SETUID"));
         assert!(has_pair(&args, "--cap-add", "CAP_SETGID"));
@@ -818,7 +821,7 @@ mod tests {
     #[test]
     fn bwrap_args_direnv_flag() {
         let ctx = test_ctx();
-        let with = build_bwrap_args(&ctx, &[], &[], false, true, &["bash".into()]);
+        let with = build_bwrap_args(&ctx, &[], &[], &[], false, true, &["bash".into()]);
         let without = default_args(&ctx);
         assert!(with.contains(&"--direnv".into()));
         assert!(!without.contains(&"--direnv".into()));
@@ -829,6 +832,7 @@ mod tests {
         let ctx = test_ctx();
         let args = build_bwrap_args(
             &ctx,
+            &[],
             &[],
             &[],
             false,
@@ -848,7 +852,7 @@ mod tests {
             (MountType::RoBind, "/sys/fs/cgroup"),
             (MountType::DevBind, "/dev/net/tun"),
         ];
-        let args = build_bwrap_args(&ctx, &mounts, &[], false, false, &["bash".into()]);
+        let args = build_bwrap_args(&ctx, &mounts, &[], &[], false, false, &["bash".into()]);
         assert!(has_triple(
             &args,
             "--ro-bind",
@@ -870,7 +874,7 @@ mod tests {
             (MountType::RoBind, "/run/binfmt"),
             (MountType::RoBind, "/proc/sys/fs/binfmt_misc"),
         ];
-        let args = build_bwrap_args(&ctx, &mounts, &[], false, false, &["bash".into()]);
+        let args = build_bwrap_args(&ctx, &mounts, &[], &[], false, false, &["bash".into()]);
         assert!(has_triple(&args, "--ro-bind", "/run/binfmt", "/run/binfmt"));
         assert!(has_triple(
             &args,
@@ -884,7 +888,7 @@ mod tests {
     fn bwrap_args_binfmt_misc_after_proc() {
         let ctx = test_ctx();
         let mounts = vec![(MountType::RoBind, "/proc/sys/fs/binfmt_misc")];
-        let args = build_bwrap_args(&ctx, &mounts, &[], false, false, &["bash".into()]);
+        let args = build_bwrap_args(&ctx, &mounts, &[], &[], false, false, &["bash".into()]);
         let proc_pos = args
             .windows(2)
             .position(|w| w[0] == "--proc" && w[1] == "/proc")
@@ -898,6 +902,129 @@ mod tests {
             })
             .unwrap();
         assert!(binfmt_pos > proc_pos);
+    }
+
+    fn args_with_extra(ctx: &SandboxContext, extra_mounts: &[ExtraMount]) -> Vec<OsString> {
+        build_bwrap_args(ctx, &[], extra_mounts, &[], false, false, &["bash".into()])
+    }
+
+    fn extra(kind: MountType, path: &str) -> ExtraMount {
+        ExtraMount {
+            kind,
+            path: PathBuf::from(path),
+            typed: PathBuf::from(path),
+        }
+    }
+
+    fn pair_pos(args: &[OsString], a: impl AsRef<OsStr>, b: impl AsRef<OsStr>) -> usize {
+        let (a, b) = (a.as_ref(), b.as_ref());
+        args.windows(2)
+            .position(|w| w[0] == a && w[1] == b)
+            .unwrap_or_else(|| panic!("missing {a:?} {b:?}"))
+    }
+
+    fn triple_pos(
+        args: &[OsString],
+        a: impl AsRef<OsStr>,
+        b: impl AsRef<OsStr>,
+        c: impl AsRef<OsStr>,
+    ) -> usize {
+        let (a, b, c) = (a.as_ref(), b.as_ref(), c.as_ref());
+        args.windows(3)
+            .position(|w| w[0] == a && w[1] == b && w[2] == c)
+            .unwrap_or_else(|| panic!("missing {a:?} {b:?} {c:?}"))
+    }
+
+    #[test]
+    fn bwrap_args_extra_mount_flag_per_kind() {
+        let ctx = test_ctx();
+        let args = args_with_extra(
+            &ctx,
+            &[
+                extra(MountType::RoBind, "/srv/ro"),
+                extra(MountType::Bind, "/srv/rw"),
+                extra(MountType::DevBind, "/dev/dri"),
+            ],
+        );
+        assert!(has_triple(&args, "--ro-bind", "/srv/ro", "/srv/ro"));
+        assert!(has_triple(&args, "--bind", "/srv/rw", "/srv/rw"));
+        assert!(has_triple(&args, "--dev-bind", "/dev/dri", "/dev/dri"));
+    }
+
+    #[test]
+    fn bwrap_args_without_extra_mounts_project_follows_tmpfs() {
+        let ctx = test_ctx();
+        let args = default_args(&ctx);
+        let var_tmp = pair_pos(&args, "--tmpfs", "/var/tmp");
+        assert_eq!(
+            args[var_tmp + 2..var_tmp + 5],
+            ["--bind", "/home/testuser/project", "/home/testuser/project"]
+        );
+    }
+
+    #[test]
+    fn bwrap_args_extra_mounts_add_only_their_triples() {
+        let ctx = test_ctx();
+        let extra_mounts = [
+            extra(MountType::RoBind, "/srv/a"),
+            extra(MountType::Bind, "/srv/b"),
+        ];
+        let mut args = args_with_extra(&ctx, &extra_mounts);
+        let start = triple_pos(&args, "--ro-bind", "/srv/a", "/srv/a");
+        args.drain(start..start + 3 * extra_mounts.len());
+        assert_eq!(args, default_args(&ctx));
+    }
+
+    #[test]
+    fn bwrap_args_extra_mounts_position() {
+        let ctx = test_ctx();
+        let args = args_with_extra(
+            &ctx,
+            &[
+                extra(MountType::Bind, "/srv/c"),
+                extra(MountType::RoBind, "/srv/a"),
+                extra(MountType::DevBind, "/srv/b"),
+            ],
+        );
+        let first = triple_pos(&args, "--bind", "/srv/c", "/srv/c");
+        let second = triple_pos(&args, "--ro-bind", "/srv/a", "/srv/a");
+        let third = triple_pos(&args, "--dev-bind", "/srv/b", "/srv/b");
+        assert_eq!(second, first + 3);
+        assert_eq!(third, second + 3);
+
+        let home = triple_pos(&args, "--bind", "/tmp/sandbox/home", "/home/testuser");
+        let tmp = pair_pos(&args, "--tmpfs", "/tmp");
+        let var_tmp = pair_pos(&args, "--tmpfs", "/var/tmp");
+        assert!(home < first);
+        assert!(tmp < first);
+        assert!(var_tmp < first);
+
+        let project = triple_pos(
+            &args,
+            "--bind",
+            "/home/testuser/project",
+            "/home/testuser/project",
+        );
+        let state = persistent_state_mounts(&ctx.home, &ctx.data_dir);
+        let first_state = triple_pos(&args, &state[0], &state[1], &state[2]);
+        assert!(third < project);
+        assert!(third < first_state);
+    }
+
+    #[test]
+    fn bwrap_args_optional_mounts_precede_extra_mounts() {
+        let ctx = test_ctx();
+        let args = build_bwrap_args(
+            &ctx,
+            &[(MountType::RoBind, "/sys/fs/cgroup")],
+            &[extra(MountType::Bind, "/srv/a")],
+            &[],
+            false,
+            false,
+            &["true".into()],
+        );
+        let optional = triple_pos(&args, "--ro-bind", "/sys/fs/cgroup", "/sys/fs/cgroup");
+        assert!(optional < triple_pos(&args, "--bind", "/srv/a", "/srv/a"));
     }
 
     #[test]
