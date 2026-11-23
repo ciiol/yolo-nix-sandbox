@@ -1,3 +1,5 @@
+use std::ffi::OsString;
+
 use clap::{Parser, Subcommand};
 
 #[derive(Debug, Parser)]
@@ -16,58 +18,55 @@ pub enum Command {
     /// Run an arbitrary command in the sandbox
     Run {
         #[arg(required = true, trailing_var_arg = true, allow_hyphen_values = true)]
-        args: Vec<String>,
+        args: Vec<OsString>,
     },
     /// Run Claude with --dangerously-skip-permissions
     #[command(disable_help_flag = true)]
     Claude {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
-        args: Vec<String>,
+        args: Vec<OsString>,
     },
     /// Run Codex with --yolo
     #[command(disable_help_flag = true)]
     Codex {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
-        args: Vec<String>,
+        args: Vec<OsString>,
     },
     /// Run Ralphex
     #[command(disable_help_flag = true)]
     Ralphex {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
-        args: Vec<String>,
+        args: Vec<OsString>,
     },
     /// Run pi-coding-agent
     #[command(disable_help_flag = true)]
     Pi {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
-        args: Vec<String>,
+        args: Vec<OsString>,
     },
 }
 
 impl Command {
-    pub fn resolve(self) -> Vec<String> {
+    pub fn resolve(self) -> Vec<OsString> {
         match self {
             Command::Run { args } => args,
             Command::Claude { args } => {
-                let mut resolved = vec![
-                    "claude".to_string(),
-                    "--dangerously-skip-permissions".to_string(),
-                ];
+                let mut resolved = vec!["claude".into(), "--dangerously-skip-permissions".into()];
                 resolved.extend(args);
                 resolved
             }
             Command::Codex { args } => {
-                let mut resolved = vec!["codex".to_string(), "--yolo".to_string()];
+                let mut resolved = vec!["codex".into(), "--yolo".into()];
                 resolved.extend(args);
                 resolved
             }
             Command::Ralphex { args } => {
-                let mut resolved = vec!["ralphex".to_string()];
+                let mut resolved = vec!["ralphex".into()];
                 resolved.extend(args);
                 resolved
             }
             Command::Pi { args } => {
-                let mut resolved = vec!["pi".to_string()];
+                let mut resolved = vec!["pi".into()];
                 resolved.extend(args);
                 resolved
             }
@@ -79,6 +78,8 @@ impl Command {
 mod tests {
     use super::*;
     use clap::error::ErrorKind;
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
 
     fn parse(args: &[&str]) -> Result<Cli, clap::Error> {
         Cli::try_parse_from(args)
@@ -95,6 +96,15 @@ mod tests {
         let cli = parse(&["yolo", "run", "bash", "-c", "echo hi"]).unwrap();
         let resolved = cli.command.resolve();
         assert_eq!(resolved, vec!["bash", "-c", "echo hi"]);
+    }
+
+    #[test]
+    fn run_keeps_non_utf8_args() {
+        let arg = OsStr::from_bytes(b"caf\xe9");
+        let cli =
+            Cli::try_parse_from([OsStr::new("yolo"), OsStr::new("run"), OsStr::new("ls"), arg])
+                .unwrap();
+        assert_eq!(cli.command.resolve(), [OsStr::new("ls"), arg]);
     }
 
     #[test]

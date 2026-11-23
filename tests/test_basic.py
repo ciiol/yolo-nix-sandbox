@@ -3,6 +3,7 @@
 import getpass
 import os
 import socket
+import subprocess
 
 
 def test_echo(yolo):
@@ -15,6 +16,21 @@ def test_pwd(yolo, project_path):
     """yolo run pwd outputs current working directory."""
     result = yolo("pwd")
     assert result.stdout.strip() == str(project_path)
+
+
+def test_pwd_non_utf8(yolo_bin, sandbox_env, tmp_path):
+    """yolo run pwd works from a directory whose name is not valid UTF-8."""
+    project = tmp_path / os.fsdecode(b"caf\xe9")
+    project.mkdir()
+    result = subprocess.run(
+        [yolo_bin, "run", "pwd"],
+        capture_output=True,
+        check=True,
+        cwd=project,
+        env=sandbox_env,
+        timeout=60,
+    )
+    assert result.stdout.rstrip(b"\n") == os.fsencode(project)
 
 
 def test_whoami(yolo):

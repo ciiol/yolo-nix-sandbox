@@ -1,5 +1,7 @@
 use std::env;
+use std::ffi::{OsStr, OsString};
 use std::fs;
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{ExitStatus, Stdio};
@@ -11,7 +13,7 @@ use crate::bwrap;
 use crate::etc;
 use crate::uid;
 
-fn parse_required_env_path(name: &str, value: Option<String>) -> Result<PathBuf> {
+fn parse_required_env_path(name: &str, value: Option<OsString>) -> Result<PathBuf> {
     let val = value.ok_or_else(|| anyhow::anyhow!("{name} env var is not set"))?;
     if val.is_empty() {
         anyhow::bail!("{name} env var is empty");
@@ -20,15 +22,15 @@ fn parse_required_env_path(name: &str, value: Option<String>) -> Result<PathBuf>
 }
 
 fn sandbox_env_path(name: &str) -> Result<PathBuf> {
-    parse_required_env_path(name, env::var(name).ok())
+    parse_required_env_path(name, env::var_os(name))
 }
 
-fn parse_optional_env_path(value: Option<String>) -> Option<PathBuf> {
+fn parse_optional_env_path(value: Option<OsString>) -> Option<PathBuf> {
     value.filter(|v| !v.is_empty()).map(PathBuf::from)
 }
 
 fn sandbox_env_path_optional(name: &str) -> Option<PathBuf> {
-    parse_optional_env_path(env::var(name).ok())
+    parse_optional_env_path(env::var_os(name))
 }
 
 /// Holds the sandbox's /etc and home. Processes in the sandbox can leave
@@ -95,12 +97,13 @@ fn gen_subid_content(user: &str, id: u32, count: u32) -> String {
 }
 
 fn detect_direnv(pwd: &Path) -> bool {
-    direnv_loaded_for(pwd, env::var("DIRENV_DIR").ok().as_deref()) && envrc_allowed()
+    direnv_loaded_for(pwd, env::var_os("DIRENV_DIR").as_deref()) && envrc_allowed()
 }
 
 /// Whether direnv in the calling shell has loaded `pwd`'s own .envrc.
-fn direnv_loaded_for(pwd: &Path, direnv_dir: Option<&str>) -> bool {
-    direnv_dir == Some(format!("-{}", pwd.display()).as_str()) && pwd.join(".envrc").is_file()
+fn direnv_loaded_for(pwd: &Path, direnv_dir: Option<&OsStr>) -> bool {
+    direnv_dir.and_then(|dir| dir.as_bytes().strip_prefix(b"-")) == Some(pwd.as_os_str().as_bytes())
+        && pwd.join(".envrc").is_file()
 }
 
 fn envrc_allowed() -> bool {
@@ -150,16 +153,15 @@ fn detect_optional_mounts() -> Vec<(MountType, &'static str)> {
     mounts
 }
 
-fn collect_terminal_vars() -> Vec<(String, String)> {
+fn collect_terminal_vars() -> Vec<(String, OsString)> {
     let mut vars = Vec::new();
     for key in ["TERM", "COLORTERM", "TERM_PROGRAM", "TERM_PROGRAM_VERSION"] {
         if let Some(val) = env::var(key).ok().filter(|v| !v.is_empty()) {
-            vars.push((key.into(), val));
+            vars.push((key.into(), val.into()));
         }
     }
-    let host_terminfo_dirs = env::var("TERMINFO_DIRS")
-        .ok()
-        .and_then(|raw| resolve_host_terminfo_dirs(&raw));
+    let host_terminfo_dirs =
+        env::var_os("TERMINFO_DIRS").and_then(|raw| resolve_host_terminfo_dirs(&raw));
     if let Some(dirs) = host_terminfo_dirs {
         vars.push(("YOLO_HOST_TERMINFO_DIRS".into(), dirs));
     }
@@ -174,28 +176,27 @@ fn collect_terminal_vars() -> Vec<(String, String)> {
 /// `YOLO_HOST_TERMINFO_DIRS` and merged back into `TERMINFO_DIRS` from
 /// `environment.extraInit` (a raw `TERMINFO_DIRS` setenv would be clobbered
 /// by `/etc/set-environment`).
-fn resolve_host_terminfo_dirs(raw: &str) -> Option<String> {
+fn resolve_host_terminfo_dirs(raw: &OsStr) -> Option<OsString> {
     let mut seen = std::collections::BTreeSet::new();
     let mut out = Vec::new();
-    for entry in raw.split(':').filter(|s| !s.is_empty()) {
-        if let Ok(canonical) = std::fs::canonicalize(entry) {
-            let s = canonical.to_string_lossy().into_owned();
-            if seen.insert(s.clone()) {
-                out.push(s);
-            }
+    for entry in env::split_paths(raw).filter(|p| !p.as_os_str().is_empty()) {
+        if let Ok(canonical) = fs::canonicalize(entry)
+            && seen.insert(canonical.clone())
+        {
+            out.push(canonical);
         }
     }
     if out.is_empty() {
         None
     } else {
-        Some(out.join(":"))
+        env::join_paths(out).ok()
     }
 }
 
 struct SandboxContext {
     user: String,
     uid: u32,
-    home: String,
+    home: PathBuf,
     pwd: PathBuf,
     etc_dir: PathBuf,
     home_dir: PathBuf,
@@ -245,34 +246,34 @@ fn prepare_data_dir(data_dir: &Path) -> Result<()> {
     Ok(())
 }
 
-fn persistent_state_mounts(home: &str, data_dir: &Path) -> Vec<String> {
+fn persistent_state_mounts(home: &Path, data_dir: &Path) -> Vec<OsString> {
     let ssh = data_dir.join("ssh");
-    let mut args: Vec<String> = Vec::new();
+    let mut args: Vec<OsString> = Vec::new();
 
     for (subdir, target) in WRITABLE_STATE_DIRS {
         args.extend([
             "--bind".into(),
-            data_dir.join(subdir).display().to_string(),
-            format!("{home}/{target}"),
+            data_dir.join(subdir).into(),
+            home.join(target).into(),
         ]);
     }
 
     args.extend([
         "--ro-bind".into(),
-        data_dir.join("git").display().to_string(),
-        format!("{home}/.config/git"),
+        data_dir.join("git").into(),
+        home.join(".config/git").into(),
         "--ro-bind".into(),
-        ssh.display().to_string(),
-        format!("{home}/.ssh"),
+        ssh.clone().into(),
+        home.join(".ssh").into(),
     ]);
 
     args.extend([
         "--bind".into(),
-        ssh.join("known_hosts").display().to_string(),
-        format!("{home}/.ssh/known_hosts"),
+        ssh.join("known_hosts").into(),
+        home.join(".ssh/known_hosts").into(),
         "--bind".into(),
-        ssh.join("allowed_signers").display().to_string(),
-        format!("{home}/.ssh/allowed_signers"),
+        ssh.join("allowed_signers").into(),
+        home.join(".ssh/allowed_signers").into(),
     ]);
 
     args
@@ -281,16 +282,16 @@ fn persistent_state_mounts(home: &str, data_dir: &Path) -> Vec<String> {
 fn build_bwrap_args(
     ctx: &SandboxContext,
     optional_mounts: &[(MountType, &str)],
-    terminal_vars: &[(String, String)],
+    terminal_vars: &[(String, OsString)],
     wide_uid: bool,
     use_direnv: bool,
-    command: &[String],
-) -> Vec<String> {
+    command: &[OsString],
+) -> Vec<OsString> {
     let home = &ctx.home;
-    let pwd = ctx.pwd.display().to_string();
+    let pwd = &ctx.pwd;
     let xdg_runtime_dir = format!("/run/user/{}", ctx.uid);
 
-    let mut args: Vec<String> = Vec::new();
+    let mut args: Vec<OsString> = Vec::new();
 
     args.extend([
         "--ro-bind".into(),
@@ -303,14 +304,14 @@ fn build_bwrap_args(
         "/nix/var/nix/daemon-socket".into(),
         "/nix/var/nix/daemon-socket".into(),
         "--ro-bind".into(),
-        ctx.profile.display().to_string(),
+        ctx.profile.clone().into(),
         "/run/current-system/sw".into(),
         "--bind".into(),
-        ctx.etc_dir.display().to_string(),
+        ctx.etc_dir.clone().into(),
         "/etc".into(),
         "--bind".into(),
-        ctx.home_dir.display().to_string(),
-        home.clone(),
+        ctx.home_dir.clone().into(),
+        home.into(),
         "--proc".into(),
         "/proc".into(),
         "--dev".into(),
@@ -331,29 +332,29 @@ fn build_bwrap_args(
         "--tmpfs".into(),
         "/var/tmp".into(),
         "--bind".into(),
-        pwd.clone(),
-        pwd,
+        pwd.into(),
+        pwd.into(),
     ]);
 
     args.extend(persistent_state_mounts(home, &ctx.data_dir));
 
-    args.extend(["--dir".into(), xdg_runtime_dir.clone()]);
+    args.extend(["--dir".into(), xdg_runtime_dir.clone().into()]);
 
     args.extend([
         "--clearenv".into(),
         "--setenv".into(),
         "HOME".into(),
-        home.clone(),
+        home.into(),
         "--setenv".into(),
         "USER".into(),
-        ctx.user.clone(),
+        ctx.user.clone().into(),
         "--setenv".into(),
         "XDG_RUNTIME_DIR".into(),
-        xdg_runtime_dir,
+        xdg_runtime_dir.into(),
     ]);
 
     for (key, val) in terminal_vars {
-        args.extend(["--setenv".into(), key.clone(), val.clone()]);
+        args.extend(["--setenv".into(), key.into(), val.clone()]);
     }
 
     args.extend([
@@ -361,7 +362,7 @@ fn build_bwrap_args(
         "--unshare-pid".into(),
         "--unshare-uts".into(),
         "--chdir".into(),
-        ctx.pwd.display().to_string(),
+        pwd.into(),
         "--die-with-parent".into(),
     ]);
 
@@ -376,23 +377,15 @@ fn build_bwrap_args(
     }
 
     if let Some(path) = &ctx.usrbinenv {
-        args.extend([
-            "--symlink".into(),
-            path.display().to_string(),
-            "/usr/bin/env".into(),
-        ]);
+        args.extend(["--symlink".into(), path.into(), "/usr/bin/env".into()]);
     }
 
     if let Some(path) = &ctx.binsh {
-        args.extend([
-            "--symlink".into(),
-            path.display().to_string(),
-            "/bin/sh".into(),
-        ]);
+        args.extend(["--symlink".into(), path.into(), "/bin/sh".into()]);
     }
 
     args.push("--".into());
-    args.push(ctx.entrypoint.display().to_string());
+    args.push(ctx.entrypoint.clone().into());
     if use_direnv {
         args.push("--direnv".into());
     }
@@ -415,11 +408,11 @@ fn current_account() -> Result<etc::Account> {
         uid: uid.as_raw(),
         group: group.name,
         gid: gid.as_raw(),
-        home: env::var("HOME").context("HOME not set")?,
+        home: env::var_os("HOME").context("HOME not set")?.into(),
     })
 }
 
-pub fn run(command: &[String]) -> Result<ExitStatus> {
+pub fn run(command: &[OsString]) -> Result<ExitStatus> {
     let profile = sandbox_env_path("SANDBOX_PROFILE")?;
     let etc_source = sandbox_env_path("SANDBOX_ETC")?;
     let entrypoint = sandbox_env_path("SANDBOX_ENTRYPOINT")?;
@@ -441,9 +434,9 @@ pub fn run(command: &[String]) -> Result<ExitStatus> {
     let home_dir = tmpdir.path().join("home");
     fs::create_dir(&home_dir).context("failed to create home dir")?;
 
-    let data_home = match env::var("XDG_DATA_HOME") {
-        Ok(dir) if !dir.is_empty() => PathBuf::from(dir),
-        _ => PathBuf::from(&account.home).join(".local/share"),
+    let data_home = match env::var_os("XDG_DATA_HOME") {
+        Some(dir) if !dir.is_empty() => PathBuf::from(dir),
+        _ => account.home.join(".local/share"),
     };
     let data_dir = data_home.join("yolo");
     prepare_data_dir(&data_dir)?;
@@ -522,16 +515,23 @@ mod tests {
         }
     }
 
-    fn default_args(ctx: &SandboxContext) -> Vec<String> {
+    fn default_args(ctx: &SandboxContext) -> Vec<OsString> {
         build_bwrap_args(ctx, &[], &[], false, false, &["bash".into()])
     }
 
-    fn has_triple(args: &[String], a: &str, b: &str, c: &str) -> bool {
-        args.windows(3).any(|w| w[0] == a && w[1] == b && w[2] == c)
+    fn has_triple(
+        args: &[OsString],
+        a: impl AsRef<OsStr>,
+        b: impl AsRef<OsStr>,
+        c: impl AsRef<OsStr>,
+    ) -> bool {
+        args.windows(3)
+            .any(|w| w[0] == a.as_ref() && w[1] == b.as_ref() && w[2] == c.as_ref())
     }
 
-    fn has_pair(args: &[String], a: &str, b: &str) -> bool {
-        args.windows(2).any(|w| w[0] == a && w[1] == b)
+    fn has_pair(args: &[OsString], a: impl AsRef<OsStr>, b: impl AsRef<OsStr>) -> bool {
+        args.windows(2)
+            .any(|w| w[0] == a.as_ref() && w[1] == b.as_ref())
     }
 
     #[test]
@@ -612,6 +612,24 @@ mod tests {
     }
 
     #[test]
+    fn bwrap_args_keep_non_utf8_paths() {
+        let mut ctx = test_ctx();
+        ctx.home = PathBuf::from(OsStr::from_bytes(b"/home/caf\xe9"));
+        ctx.pwd = PathBuf::from(OsStr::from_bytes(b"/home/caf\xe9/project"));
+        let args = default_args(&ctx);
+        assert!(has_triple(&args, "--bind", &ctx.pwd, &ctx.pwd));
+        assert!(has_pair(&args, "--chdir", &ctx.pwd));
+        assert!(has_triple(&args, "--bind", "/tmp/sandbox/home", &ctx.home));
+        assert!(has_triple(&args, "--setenv", "HOME", &ctx.home));
+        assert!(has_triple(
+            &args,
+            "--bind",
+            "/tmp/sandbox/data/claude",
+            ctx.home.join(".claude")
+        ));
+    }
+
+    #[test]
     fn bwrap_args_data_dir_mounts() {
         let ctx = test_ctx();
         let args = default_args(&ctx);
@@ -675,13 +693,13 @@ mod tests {
     fn prepare_data_dir_creates_every_mount_source() {
         let data_dir = tempfile::tempdir().unwrap();
         prepare_data_dir(data_dir.path()).unwrap();
-        let args = persistent_state_mounts("/home/testuser", data_dir.path());
+        let args = persistent_state_mounts(Path::new("/home/testuser"), data_dir.path());
         for mount in args.chunks(3) {
-            assert!(matches!(mount[0].as_str(), "--bind" | "--ro-bind"));
+            assert!(mount[0] == "--bind" || mount[0] == "--ro-bind");
             assert!(
                 Path::new(&mount[1]).exists(),
                 "missing mount source {}",
-                mount[1]
+                mount[1].display()
             );
         }
     }
@@ -743,7 +761,7 @@ mod tests {
             ),
         ];
         let args = build_bwrap_args(&ctx, &[], &term_vars, false, false, &["bash".into()]);
-        assert!(args.contains(&"--clearenv".to_string()));
+        assert!(args.contains(&"--clearenv".into()));
         assert!(has_triple(&args, "--setenv", "HOME", "/home/testuser"));
         assert!(has_triple(&args, "--setenv", "USER", "testuser"));
         assert!(has_triple(
@@ -774,10 +792,10 @@ mod tests {
     fn bwrap_args_namespace_flags() {
         let ctx = test_ctx();
         let args = default_args(&ctx);
-        assert!(args.contains(&"--unshare-ipc".to_string()));
-        assert!(args.contains(&"--unshare-pid".to_string()));
-        assert!(args.contains(&"--unshare-uts".to_string()));
-        assert!(args.contains(&"--die-with-parent".to_string()));
+        assert!(args.contains(&"--unshare-ipc".into()));
+        assert!(args.contains(&"--unshare-pid".into()));
+        assert!(args.contains(&"--unshare-uts".into()));
+        assert!(args.contains(&"--die-with-parent".into()));
         assert!(has_pair(&args, "--chdir", "/home/testuser/project"));
     }
 
@@ -785,7 +803,7 @@ mod tests {
     fn bwrap_args_wide_uid_flags() {
         let ctx = test_ctx();
         let args = build_bwrap_args(&ctx, &[], &[], true, false, &["bash".into()]);
-        assert!(args.contains(&"--unshare-user".to_string()));
+        assert!(args.contains(&"--unshare-user".into()));
         assert!(has_pair(&args, "--cap-add", "CAP_SETUID"));
         assert!(has_pair(&args, "--cap-add", "CAP_SETGID"));
     }
@@ -794,7 +812,7 @@ mod tests {
     fn bwrap_args_no_wide_uid_no_unshare_user() {
         let ctx = test_ctx();
         let args = default_args(&ctx);
-        assert!(!args.contains(&"--unshare-user".to_string()));
+        assert!(!args.contains(&"--unshare-user".into()));
     }
 
     #[test]
@@ -802,8 +820,8 @@ mod tests {
         let ctx = test_ctx();
         let with = build_bwrap_args(&ctx, &[], &[], false, true, &["bash".into()]);
         let without = default_args(&ctx);
-        assert!(with.contains(&"--direnv".to_string()));
-        assert!(!without.contains(&"--direnv".to_string()));
+        assert!(with.contains(&"--direnv".into()));
+        assert!(!without.contains(&"--direnv".into()));
     }
 
     #[test]
@@ -924,11 +942,27 @@ mod tests {
         tmp
     }
 
+    fn direnv_dir_for(path: &Path) -> OsString {
+        let mut dir = OsString::from("-");
+        dir.push(path);
+        dir
+    }
+
     #[test]
     fn direnv_loaded_for_project_dir() {
         let project = project_with_envrc();
-        let direnv_dir = format!("-{}", project.path().display());
+        let direnv_dir = direnv_dir_for(project.path());
         assert!(direnv_loaded_for(project.path(), Some(&direnv_dir)));
+    }
+
+    #[test]
+    fn direnv_loaded_for_non_utf8_project_dir() {
+        let tmp = tempfile::tempdir().unwrap();
+        let project = tmp.path().join(OsStr::from_bytes(b"caf\xe9"));
+        fs::create_dir(&project).unwrap();
+        fs::write(project.join(".envrc"), "").unwrap();
+        let direnv_dir = direnv_dir_for(&project);
+        assert!(direnv_loaded_for(&project, Some(&direnv_dir)));
     }
 
     #[test]
@@ -943,14 +977,14 @@ mod tests {
         let subdir = project.path().join("sub");
         fs::create_dir(&subdir).unwrap();
         fs::write(subdir.join(".envrc"), "").unwrap();
-        let direnv_dir = format!("-{}", project.path().display());
+        let direnv_dir = direnv_dir_for(project.path());
         assert!(!direnv_loaded_for(&subdir, Some(&direnv_dir)));
     }
 
     #[test]
     fn direnv_not_loaded_without_envrc() {
         let project = tempfile::tempdir().unwrap();
-        let direnv_dir = format!("-{}", project.path().display());
+        let direnv_dir = direnv_dir_for(project.path());
         assert!(!direnv_loaded_for(project.path(), Some(&direnv_dir)));
     }
 
@@ -981,14 +1015,14 @@ mod tests {
         std::os::unix::fs::symlink(&target1, &link1).unwrap();
         std::os::unix::fs::symlink(&target2, &link2).unwrap();
 
-        let raw = format!("{}:{}", link1.display(), link2.display());
+        let raw = env::join_paths([&link1, &link2]).unwrap();
         let result = resolve_host_terminfo_dirs(&raw).unwrap();
 
-        let expected = format!(
-            "{}:{}",
-            fs::canonicalize(&target1).unwrap().display(),
-            fs::canonicalize(&target2).unwrap().display()
-        );
+        let expected = env::join_paths([
+            fs::canonicalize(&target1).unwrap(),
+            fs::canonicalize(&target2).unwrap(),
+        ])
+        .unwrap();
         assert_eq!(result, expected);
     }
 
@@ -999,13 +1033,10 @@ mod tests {
         fs::create_dir(&valid).unwrap();
         let bogus = tmp.path().join("does-not-exist");
 
-        let raw = format!("{}:{}", bogus.display(), valid.display());
+        let raw = env::join_paths([&bogus, &valid]).unwrap();
         let result = resolve_host_terminfo_dirs(&raw).unwrap();
 
-        assert_eq!(
-            result,
-            fs::canonicalize(&valid).unwrap().display().to_string()
-        );
+        assert_eq!(result, fs::canonicalize(&valid).unwrap().into_os_string());
     }
 
     #[test]
@@ -1018,17 +1049,16 @@ mod tests {
         std::os::unix::fs::symlink(&target, &first_link).unwrap();
         std::os::unix::fs::symlink(&target, &second_link).unwrap();
 
-        let raw = format!("{}:{}", first_link.display(), second_link.display());
+        let raw = env::join_paths([&first_link, &second_link]).unwrap();
         let result = resolve_host_terminfo_dirs(&raw).unwrap();
 
-        let canonical = fs::canonicalize(&target).unwrap().display().to_string();
-        assert_eq!(result, canonical);
+        assert_eq!(result, fs::canonicalize(&target).unwrap().into_os_string());
     }
 
     #[test]
     fn resolve_host_terminfo_dirs_empty() {
-        assert!(resolve_host_terminfo_dirs("").is_none());
-        assert!(resolve_host_terminfo_dirs(":").is_none());
+        assert!(resolve_host_terminfo_dirs(OsStr::new("")).is_none());
+        assert!(resolve_host_terminfo_dirs(OsStr::new(":")).is_none());
     }
 
     #[test]
@@ -1091,7 +1121,7 @@ mod tests {
     #[test]
     fn parse_optional_env_path_treats_none_and_empty_as_absent() {
         assert!(parse_optional_env_path(None).is_none());
-        assert!(parse_optional_env_path(Some(String::new())).is_none());
+        assert!(parse_optional_env_path(Some(OsString::new())).is_none());
         assert_eq!(
             parse_optional_env_path(Some("/nix/store/x/bin/env".into())),
             Some(PathBuf::from("/nix/store/x/bin/env"))

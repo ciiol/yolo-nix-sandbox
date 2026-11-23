@@ -1,3 +1,4 @@
+use std::ffi::OsString;
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read as _, Write};
 use std::os::unix::io::OwnedFd;
@@ -48,13 +49,13 @@ fn bwrap_command() -> Command {
     cmd
 }
 
-fn build_simple_command(bwrap_args: &[String]) -> Command {
+fn build_simple_command(bwrap_args: &[OsString]) -> Command {
     let mut cmd = bwrap_command();
     cmd.args(bwrap_args);
     cmd
 }
 
-fn build_wide_uid_command(bwrap_args: &[String]) -> Command {
+fn build_wide_uid_command(bwrap_args: &[OsString]) -> Command {
     let mut cmd = bwrap_command();
     cmd.args(["--info-fd", "3", "--userns-block-fd", "4"]);
     cmd.args(bwrap_args);
@@ -62,7 +63,7 @@ fn build_wide_uid_command(bwrap_args: &[String]) -> Command {
 }
 
 /// Run bwrap with only the invoking user's own IDs mapped.
-pub fn run_simple(bwrap_args: &[String]) -> Result<ExitStatus> {
+pub fn run_simple(bwrap_args: &[OsString]) -> Result<ExitStatus> {
     build_simple_command(bwrap_args)
         .status()
         .context("failed to execute bwrap")
@@ -109,7 +110,7 @@ impl Drop for BwrapGuard {
 
 /// Run bwrap with wide-UID user namespace mapping.
 pub fn run_wide_uid(
-    bwrap_args: &[String],
+    bwrap_args: &[OsString],
     config: &WideUidConfig,
     tmpdir: &Path,
 ) -> Result<ExitStatus> {
@@ -280,7 +281,7 @@ mod tests {
 
     #[test]
     fn simple_command_has_correct_args() {
-        let bwrap_args: Vec<String> = vec![
+        let bwrap_args: Vec<OsString> = vec![
             "--bind".into(),
             "/foo".into(),
             "/bar".into(),
@@ -315,7 +316,7 @@ mod tests {
 
     #[test]
     fn wide_uid_command_includes_fd_args() {
-        let bwrap_args: Vec<String> = vec!["--bind".into(), "/a".into(), "/b".into()];
+        let bwrap_args: Vec<OsString> = vec!["--bind".into(), "/a".into(), "/b".into()];
         let cmd = build_wide_uid_command(&bwrap_args);
         assert_eq!(cmd.get_program(), "setpriv");
         let args: Vec<&OsStr> = cmd.get_args().collect();

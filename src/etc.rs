@@ -1,7 +1,8 @@
 use std::fs;
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs as unix_fs;
 use std::os::unix::fs::PermissionsExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use anyhow::Result;
 
@@ -11,15 +12,21 @@ pub struct Account {
     pub uid: u32,
     pub group: String,
     pub gid: u32,
-    pub home: String,
+    pub home: PathBuf,
 }
 
-fn format_passwd(user: &str, uid: u32, gid: u32, home: &str) -> String {
-    format!(
+fn format_passwd(user: &str, uid: u32, gid: u32, home: &Path) -> Vec<u8> {
+    let fields_before_home = format!(
         "root:x:0:0:root:/root:/bin/bash\n\
          nobody:x:65534:65534:Nobody:/:/nope\n\
-         {user}:x:{uid}:{gid}:{user}:{home}:/bin/bash\n"
-    )
+         {user}:x:{uid}:{gid}:{user}:"
+    );
+    [
+        fields_before_home.as_bytes(),
+        home.as_os_str().as_bytes(),
+        b":/bin/bash\n",
+    ]
+    .concat()
 }
 
 fn format_group(group: &str, gid: u32) -> String {
@@ -128,7 +135,13 @@ mod tests {
 
     #[test]
     fn format_passwd_output() {
-        let result = format_passwd("testuser", 1000, 1000, "/home/testuser");
+        let result = String::from_utf8(format_passwd(
+            "testuser",
+            1000,
+            1000,
+            Path::new("/home/testuser"),
+        ))
+        .unwrap();
         let lines: Vec<&str> = result.lines().collect();
         assert_eq!(lines.len(), 3);
         assert_eq!(lines[0], "root:x:0:0:root:/root:/bin/bash");
@@ -141,8 +154,16 @@ mod tests {
 
     #[test]
     fn format_passwd_different_uid_gid() {
-        let result = format_passwd("alice", 501, 20, "/Users/alice");
+        let result =
+            String::from_utf8(format_passwd("alice", 501, 20, Path::new("/Users/alice"))).unwrap();
         assert!(result.contains("alice:x:501:20:alice:/Users/alice:/bin/bash"));
+    }
+
+    #[test]
+    fn format_passwd_keeps_non_utf8_home() {
+        let home = Path::new(std::ffi::OsStr::from_bytes(b"/home/caf\xe9"));
+        let result = format_passwd("alice", 501, 20, home);
+        assert!(result.ends_with(b"alice:x:501:20:alice:/home/caf\xe9:/bin/bash\n"));
     }
 
     #[test]
