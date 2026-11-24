@@ -5,6 +5,11 @@ environment. Yolo uses `bwrap` to create a lightweight container with a NixOS
 system profile, isolated home directory, and read-write access to the current
 project directory.
 
+> [!NOTE]
+> Yolo is in daily use but still in development: its command-line interface,
+> configuration, bundled packages and Home Manager module may change
+> incompatibly before the first stable release.
+
 ## Key Features
 
 - **Shared Nix store and daemon** — the sandbox bind-mounts `/nix/store`
