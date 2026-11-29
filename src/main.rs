@@ -15,7 +15,7 @@ fn main() {
     let requested_mounts = cli.mounts();
     let command = cli.command.resolve();
 
-    let status = match sandbox::run(&requested_mounts, &command) {
+    let status = match sandbox::run(requested_mounts, command) {
         Ok(s) => s,
         Err(e) => {
             eprintln!("yolo: {e:#}");

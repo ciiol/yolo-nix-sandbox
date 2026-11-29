@@ -3,7 +3,7 @@ use std::path::PathBuf;
 
 use clap::{Parser, Subcommand};
 
-use crate::mounts::MountType;
+use crate::mounts::{BindKind, MountRequest};
 
 #[derive(Debug, Parser)]
 #[command(
@@ -29,16 +29,25 @@ pub struct Cli {
 }
 
 impl Cli {
-    pub fn mounts(&self) -> Vec<(MountType, PathBuf)> {
-        let tagged = |kind, paths: &[PathBuf]| -> Vec<_> {
-            paths.iter().map(|path| (kind, path.clone())).collect()
+    pub fn mounts(&self) -> Vec<MountRequest> {
+        let requests = |kind, flag: &str, paths: &[PathBuf]| -> Vec<_> {
+            paths
+                .iter()
+                .map(|path| MountRequest {
+                    kind,
+                    path: path.clone(),
+                    name: format!("{flag} {}", path.display()),
+                })
+                .collect()
         };
         [
-            tagged(MountType::RoBind, &self.ro),
-            tagged(MountType::Bind, &self.rw),
-            tagged(MountType::DevBind, &self.dev),
+            requests(BindKind::ReadOnly, "--ro", &self.ro),
+            requests(BindKind::ReadWrite, "--rw", &self.rw),
+            requests(BindKind::Device, "--dev", &self.dev),
         ]
-        .concat()
+        .into_iter()
+        .flatten()
+        .collect()
     }
 }
 
@@ -114,17 +123,21 @@ mod tests {
         Cli::try_parse_from(args)
     }
 
-    fn parse_mounts(args: &[&str]) -> Result<(Cli, Vec<(MountType, PathBuf)>), clap::Error> {
+    fn parse_mounts(args: &[&str]) -> Result<(Cli, Vec<(BindKind, PathBuf)>), clap::Error> {
         let cli = parse(args)?;
-        let mounts = cli.mounts();
+        let mounts = cli
+            .mounts()
+            .into_iter()
+            .map(|request| (request.kind, request.path))
+            .collect();
         Ok((cli, mounts))
     }
 
-    fn mounts(args: &[&str]) -> Vec<(MountType, PathBuf)> {
+    fn mounts(args: &[&str]) -> Vec<(BindKind, PathBuf)> {
         parse_mounts(args).unwrap().1
     }
 
-    fn mount(kind: MountType, path: &str) -> (MountType, PathBuf) {
+    fn mount(kind: BindKind, path: &str) -> (BindKind, PathBuf) {
         (kind, PathBuf::from(path))
     }
 
@@ -137,9 +150,9 @@ mod tests {
     #[test]
     fn each_mount_flag_parses_before_subcommand() {
         for (flag, kind) in [
-            ("--ro", MountType::RoBind),
-            ("--rw", MountType::Bind),
-            ("--dev", MountType::DevBind),
+            ("--ro", BindKind::ReadOnly),
+            ("--rw", BindKind::ReadWrite),
+            ("--dev", BindKind::Device),
         ] {
             let (cli, list) = parse_mounts(&["yolo", flag, "x", "run", "ls"]).unwrap();
             assert_eq!(list, vec![mount(kind, "x")], "flag {flag}");
@@ -163,26 +176,40 @@ mod tests {
         assert_eq!(
             list,
             vec![
-                mount(MountType::RoBind, "b"),
-                mount(MountType::RoBind, "d"),
-                mount(MountType::Bind, "a"),
-                mount(MountType::Bind, "e"),
-                mount(MountType::DevBind, "c"),
+                mount(BindKind::ReadOnly, "b"),
+                mount(BindKind::ReadOnly, "d"),
+                mount(BindKind::ReadWrite, "a"),
+                mount(BindKind::ReadWrite, "e"),
+                mount(BindKind::Device, "c"),
             ]
         );
     }
 
     #[test]
+    fn mounts_are_named_by_flag_and_path_as_typed() {
+        let cli = parse(&[
+            "yolo", "--ro", "../a", "--rw", "b", "--dev", "/c", "run", "ls",
+        ])
+        .unwrap();
+        let names: Vec<_> = cli
+            .mounts()
+            .into_iter()
+            .map(|request| request.name)
+            .collect();
+        assert_eq!(names, ["--ro ../a", "--rw b", "--dev /c"]);
+    }
+
+    #[test]
     fn usage_examples_parse() {
         let (cli, list) = parse_mounts(&["yolo", "--ro", "../nixpkgs", "claude"]).unwrap();
-        assert_eq!(list, vec![mount(MountType::RoBind, "../nixpkgs")]);
+        assert_eq!(list, vec![mount(BindKind::ReadOnly, "../nixpkgs")]);
         assert_eq!(
             cli.command.resolve(),
             vec!["claude", "--dangerously-skip-permissions"]
         );
 
         let (cli, list) = parse_mounts(&["yolo", "--rw", "../main-repo/.git", "claude"]).unwrap();
-        assert_eq!(list, vec![mount(MountType::Bind, "../main-repo/.git")]);
+        assert_eq!(list, vec![mount(BindKind::ReadWrite, "../main-repo/.git")]);
         assert_eq!(
             cli.command.resolve(),
             vec!["claude", "--dangerously-skip-permissions"]
@@ -199,7 +226,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             list,
-            vec![mount(MountType::Bind, "/run/user/1000/pipewire-0")]
+            vec![mount(BindKind::ReadWrite, "/run/user/1000/pipewire-0")]
         );
         assert_eq!(cli.command.resolve(), vec!["pw-play", "x.wav"]);
 
@@ -216,8 +243,8 @@ mod tests {
         assert_eq!(
             list,
             vec![
-                mount(MountType::RoBind, "/run/opengl-driver"),
-                mount(MountType::DevBind, "/dev/dri"),
+                mount(BindKind::ReadOnly, "/run/opengl-driver"),
+                mount(BindKind::Device, "/dev/dri"),
             ]
         );
         assert_eq!(cli.command.resolve(), vec!["vulkaninfo"]);
@@ -240,6 +267,12 @@ mod tests {
     #[test]
     fn mount_flag_without_value_errors() {
         let err = parse_mounts(&["yolo", "--ro"]).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidValue);
+    }
+
+    #[test]
+    fn mount_flag_with_empty_path_errors() {
+        let err = parse_mounts(&["yolo", "--rw", "", "run", "ls"]).unwrap_err();
         assert_eq!(err.kind(), ErrorKind::InvalidValue);
     }
 

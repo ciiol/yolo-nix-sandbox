@@ -32,6 +32,13 @@ def assert_absent(result, message):
     assert "bwrap:" not in result.stderr, result.stderr
 
 
+def assert_refused(result, ran, message):
+    """Checks that yolo stopped with `message` before the command ran."""
+    assert result.returncode != 0
+    assert not ran.exists(), "the command should not run"
+    assert message in result.stderr, result.stderr
+
+
 def assert_read_only(result, path):
     """Checks that touch failed on a read-only mount, not on a missing path."""
     assert result.returncode != 0, f"{path} should not be writable"
@@ -114,50 +121,44 @@ def parent(tmp_path):
     return dest
 
 
-@pytest.mark.parametrize("child_first", [False, True], ids=["parent-first", "child-first"])
-def test_ro_child_inside_rw_parent(yolo_cmd, parent, child_first):
-    rw_parent = ["--rw", parent]
-    ro_child = ["--ro", parent / "sub"]
-    flags = ro_child + rw_parent if child_first else rw_parent + ro_child
+def test_ro_child_inside_rw_parent(yolo_cmd, parent):
+    flags = ["--rw", parent, "--ro", parent / "sub"]
     yolo_cmd(*flags, "run", "touch", parent / "new")
     assert (parent / "new").exists()
     result = yolo_cmd(*flags, "run", "touch", parent / "sub" / "new", check=False)
     assert_read_only(result, parent / "sub" / "new")
 
 
-def test_project_stays_writable_below_ro_parent(
-    yolo_cmd, sandbox_env, tmp_path, tmp_path_factory, project_path, other
+def test_home_and_project_stay_writable_below_ro_parent(
+    yolo_cmd, tmp_path, home_path, project_path, other
 ):
-    # sandbox_env's HOME lies inside tmp_path. Mounting tmp_path read-only
-    # covers the sandbox home, leaving bwrap unable to create the mount points
-    # for the state directories under it.
-    env = {**sandbox_env, "HOME": str(tmp_path_factory.mktemp("home"))}
-    yolo_cmd("--ro", tmp_path, "run", "touch", project_path / "new", env=env)
+    yolo_cmd("--ro", tmp_path, "run", "touch", project_path / "new", home_path / "new")
     assert (project_path / "new").exists()
-    result = yolo_cmd("--ro", tmp_path, "run", "touch", other / "new", env=env, check=False)
+    assert not (home_path / "new").exists(), "the write should stay in the sandbox home"
+    result = yolo_cmd("--ro", tmp_path, "run", "touch", other / "new", check=False)
     assert_read_only(result, other / "new")
 
 
-def test_project_bind_covers_ro_subdirectory(yolo_cmd, project_path):
-    sub = project_path / "sub"
-    sub.mkdir()
-    yolo_cmd("--ro", sub, "run", "touch", sub / "new")
-    assert (sub / "new").exists()
+def test_ro_project_is_read_only(yolo_cmd, project_path):
+    result = yolo_cmd("--ro", ".", "run", "touch", project_path / "new", check=False)
+    assert_read_only(result, project_path / "new")
 
 
 def test_missing_path_fails(yolo_cmd, other, ran):
     missing = other / "missing"
     result = yolo_cmd("--ro", missing, "run", "touch", ran, check=False)
-    assert result.returncode != 0
-    assert not ran.exists(), "the command should not run"
-    assert str(missing) in result.stderr, result.stderr
+    assert_refused(result, ran, str(missing))
 
 
-def test_repeated_path_is_refused(yolo_cmd, other, ran):
-    result = yolo_cmd("--ro", other, "--rw", "../other", "run", "touch", ran, check=False)
-    assert result.returncode != 0
-    assert not ran.exists(), "the command should not run"
-    assert f"yolo: --rw ../other: same path as --ro {other}" in result.stderr, result.stderr
+def test_flag_at_home_is_refused(yolo_cmd, home_path, ran):
+    result = yolo_cmd("--rw", home_path, "run", "touch", ran, check=False)
+    assert_refused(result, ran, f"--rw {home_path}")
+
+
+def test_project_at_home_is_refused(yolo_cmd, sandbox_env, project_path, ran):
+    env = {**sandbox_env, "HOME": str(project_path)}
+    result = yolo_cmd("run", "touch", ran, env=env, check=False)
+    assert_refused(result, ran, f"yolo: cannot run in the home directory {project_path}")
 
 
 def test_dev_mount_permits_device_access(yolo_cmd):

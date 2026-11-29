@@ -6,18 +6,18 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{ExitStatus, Stdio};
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use nix::unistd::{Group, User, getgid, getuid};
 
 use crate::bwrap;
 use crate::etc;
-use crate::mounts::{self, ExtraMount, MountType};
+use crate::mounts::{self, BindKind, Mount, MountOp, MountRequest};
 use crate::uid;
 
 fn parse_required_env_path(name: &str, value: Option<OsString>) -> Result<PathBuf> {
-    let val = value.ok_or_else(|| anyhow::anyhow!("{name} env var is not set"))?;
+    let val = value.with_context(|| format!("{name} env var is not set"))?;
     if val.is_empty() {
-        anyhow::bail!("{name} env var is empty");
+        bail!("{name} env var is empty");
     }
     Ok(PathBuf::from(val))
 }
@@ -130,21 +130,24 @@ fn envrc_allowed() -> bool {
         .is_some_and(|v| v == 0)
 }
 
-fn detect_optional_mounts() -> Vec<(MountType, &'static str)> {
+fn detect_optional_mounts() -> Vec<Mount> {
     let mut mounts = Vec::new();
     if Path::new("/sys/fs/cgroup").is_dir() {
-        mounts.push((MountType::RoBind, "/sys/fs/cgroup"));
+        mounts.push(Mount::bind_in_place(BindKind::ReadOnly, "/sys/fs/cgroup"));
     }
     if Path::new("/dev/net/tun").exists() {
-        mounts.push((MountType::DevBind, "/dev/net/tun"));
+        mounts.push(Mount::bind_in_place(BindKind::Device, "/dev/net/tun"));
     }
     // Kernel binfmt handlers still apply inside the sandbox, but their
     // registered interpreters live under /run/binfmt, which is otherwise absent.
     if Path::new("/run/binfmt").is_dir() {
-        mounts.push((MountType::RoBind, "/run/binfmt"));
+        mounts.push(Mount::bind_in_place(BindKind::ReadOnly, "/run/binfmt"));
     }
     if Path::new("/proc/sys/fs/binfmt_misc/status").exists() {
-        mounts.push((MountType::RoBind, "/proc/sys/fs/binfmt_misc"));
+        mounts.push(Mount::bind_in_place(
+            BindKind::ReadOnly,
+            "/proc/sys/fs/binfmt_misc",
+        ));
     }
     mounts
 }
@@ -201,6 +204,15 @@ struct SandboxContext {
     entrypoint: PathBuf,
     usrbinenv: Option<PathBuf>,
     binsh: Option<PathBuf>,
+    terminal_vars: Vec<(String, OsString)>,
+    wide_uid: bool,
+    use_direnv: bool,
+}
+
+impl SandboxContext {
+    fn xdg_runtime_dir(&self) -> PathBuf {
+        PathBuf::from(format!("/run/user/{}", self.uid))
+    }
 }
 
 /// Data dir subdirectories bound read-write at these paths under the sandbox home.
@@ -242,104 +254,87 @@ fn prepare_data_dir(data_dir: &Path) -> Result<()> {
     Ok(())
 }
 
-fn persistent_state_mounts(home: &Path, data_dir: &Path) -> Vec<OsString> {
+fn persistent_state_mounts(home: &Path, data_dir: &Path) -> Vec<Mount> {
     let ssh = data_dir.join("ssh");
-    let mut args: Vec<OsString> = Vec::new();
+    let mut mounts: Vec<Mount> = WRITABLE_STATE_DIRS
+        .iter()
+        .map(|(subdir, target)| {
+            Mount::bind(
+                BindKind::ReadWrite,
+                data_dir.join(subdir),
+                home.join(target),
+            )
+        })
+        .collect();
 
-    for (subdir, target) in WRITABLE_STATE_DIRS {
-        args.extend([
-            "--bind".into(),
-            data_dir.join(subdir).into(),
-            home.join(target).into(),
-        ]);
-    }
-
-    args.extend([
-        "--ro-bind".into(),
-        data_dir.join("git").into(),
-        home.join(".config/git").into(),
-        "--ro-bind".into(),
-        ssh.clone().into(),
-        home.join(".ssh").into(),
+    mounts.extend([
+        Mount::bind(
+            BindKind::ReadOnly,
+            data_dir.join("git"),
+            home.join(".config/git"),
+        ),
+        Mount::bind(BindKind::ReadOnly, &ssh, home.join(".ssh")),
+        Mount::bind(
+            BindKind::ReadWrite,
+            ssh.join("known_hosts"),
+            home.join(".ssh/known_hosts"),
+        ),
+        Mount::bind(
+            BindKind::ReadWrite,
+            ssh.join("allowed_signers"),
+            home.join(".ssh/allowed_signers"),
+        ),
     ]);
 
-    args.extend([
-        "--bind".into(),
-        ssh.join("known_hosts").into(),
-        home.join(".ssh/known_hosts").into(),
-        "--bind".into(),
-        ssh.join("allowed_signers").into(),
-        home.join(".ssh/allowed_signers").into(),
-    ]);
-
-    args
+    mounts
 }
 
-fn bind_in_place(kind: MountType, path: impl AsRef<OsStr>) -> [OsString; 3] {
-    let path = path.as_ref();
-    [kind.bwrap_flag().into(), path.into(), path.into()]
+fn sandbox_mounts(
+    ctx: &SandboxContext,
+    optional_mounts: Vec<Mount>,
+    extra_mounts: Vec<Mount>,
+) -> Result<Vec<Mount>> {
+    let mut mounts = vec![
+        Mount::bind_in_place(BindKind::ReadOnly, "/nix/store"),
+        Mount::bind_in_place(BindKind::ReadOnly, "/nix/var/nix/db"),
+        Mount::bind_in_place(BindKind::ReadWrite, "/nix/var/nix/daemon-socket"),
+        Mount::bind(BindKind::ReadOnly, &ctx.profile, "/run/current-system/sw"),
+        Mount::bind(BindKind::ReadWrite, &ctx.etc_dir, "/etc"),
+        Mount::bind(BindKind::ReadWrite, &ctx.home_dir, &ctx.home),
+        Mount::new("/proc", MountOp::Proc),
+        Mount::new("/dev", MountOp::Dev),
+        Mount::new("/tmp", MountOp::Tmpfs),
+        Mount::new("/var/tmp", MountOp::Tmpfs),
+        Mount::new(ctx.xdg_runtime_dir(), MountOp::Dir),
+    ];
+    if let Some(target) = ctx.usrbinenv.clone() {
+        mounts.push(Mount::new("/usr/bin/env", MountOp::Symlink { target }));
+    }
+    if let Some(target) = ctx.binsh.clone() {
+        mounts.push(Mount::new("/bin/sh", MountOp::Symlink { target }));
+    }
+    mounts.extend(optional_mounts);
+    mounts.extend(persistent_state_mounts(&ctx.home, &ctx.data_dir));
+    mounts.push(
+        Mount::bind_in_place(BindKind::ReadWrite, &ctx.pwd)
+            .named(format!("the project directory {}", ctx.pwd.display())),
+    );
+    mounts.extend(extra_mounts);
+    mounts::arrange(mounts)
 }
 
 fn build_bwrap_args(
     ctx: &SandboxContext,
-    optional_mounts: &[(MountType, &str)],
-    extra_mounts: &[ExtraMount],
-    terminal_vars: &[(String, OsString)],
-    wide_uid: bool,
-    use_direnv: bool,
-    command: &[OsString],
+    mounts: Vec<Mount>,
+    command: Vec<OsString>,
 ) -> Vec<OsString> {
     let home = &ctx.home;
     let pwd = &ctx.pwd;
-    let xdg_runtime_dir = format!("/run/user/{}", ctx.uid);
 
-    let mut args: Vec<OsString> = Vec::new();
-
-    args.extend([
-        "--ro-bind".into(),
-        "/nix/store".into(),
-        "/nix/store".into(),
-        "--ro-bind".into(),
-        "/nix/var/nix/db".into(),
-        "/nix/var/nix/db".into(),
-        "--bind".into(),
-        "/nix/var/nix/daemon-socket".into(),
-        "/nix/var/nix/daemon-socket".into(),
-        "--ro-bind".into(),
-        ctx.profile.clone().into(),
-        "/run/current-system/sw".into(),
-        "--bind".into(),
-        ctx.etc_dir.clone().into(),
-        "/etc".into(),
-        "--bind".into(),
-        ctx.home_dir.clone().into(),
-        home.into(),
-        "--proc".into(),
-        "/proc".into(),
-        "--dev".into(),
-        "/dev".into(),
-    ]);
-
-    for (mount_type, path) in optional_mounts {
-        args.extend(bind_in_place(*mount_type, path));
-    }
-
-    args.extend([
-        "--tmpfs".into(),
-        "/tmp".into(),
-        "--tmpfs".into(),
-        "/var/tmp".into(),
-    ]);
-
-    for mount in extra_mounts {
-        args.extend(bind_in_place(mount.kind, &mount.path));
-    }
-
-    args.extend(["--bind".into(), pwd.into(), pwd.into()]);
-
-    args.extend(persistent_state_mounts(home, &ctx.data_dir));
-
-    args.extend(["--dir".into(), xdg_runtime_dir.clone().into()]);
+    let mut args: Vec<OsString> = mounts
+        .into_iter()
+        .flat_map(Mount::into_bwrap_args)
+        .collect();
 
     args.extend([
         "--clearenv".into(),
@@ -351,10 +346,10 @@ fn build_bwrap_args(
         ctx.user.clone().into(),
         "--setenv".into(),
         "XDG_RUNTIME_DIR".into(),
-        xdg_runtime_dir.into(),
+        ctx.xdg_runtime_dir().into(),
     ]);
 
-    for (key, val) in terminal_vars {
+    for (key, val) in &ctx.terminal_vars {
         args.extend(["--setenv".into(), key.into(), val.clone()]);
     }
 
@@ -367,7 +362,7 @@ fn build_bwrap_args(
         "--die-with-parent".into(),
     ]);
 
-    if wide_uid {
+    if ctx.wide_uid {
         args.extend([
             "--unshare-user".into(),
             "--cap-add".into(),
@@ -377,20 +372,12 @@ fn build_bwrap_args(
         ]);
     }
 
-    if let Some(path) = &ctx.usrbinenv {
-        args.extend(["--symlink".into(), path.into(), "/usr/bin/env".into()]);
-    }
-
-    if let Some(path) = &ctx.binsh {
-        args.extend(["--symlink".into(), path.into(), "/bin/sh".into()]);
-    }
-
     args.push("--".into());
     args.push(ctx.entrypoint.clone().into());
-    if use_direnv {
+    if ctx.use_direnv {
         args.push("--direnv".into());
     }
-    args.extend(command.iter().cloned());
+    args.extend(command);
 
     args
 }
@@ -413,14 +400,21 @@ fn current_account() -> Result<etc::Account> {
     })
 }
 
-pub fn run(requested_mounts: &[(MountType, PathBuf)], command: &[OsString]) -> Result<ExitStatus> {
+pub fn run(requested_mounts: Vec<MountRequest>, command: Vec<OsString>) -> Result<ExitStatus> {
     let profile = sandbox_env_path("SANDBOX_PROFILE")?;
     let etc_source = sandbox_env_path("SANDBOX_ETC")?;
     let entrypoint = sandbox_env_path("SANDBOX_ENTRYPOINT")?;
 
     let account = current_account()?;
     let pwd = env::current_dir().context("failed to get current directory")?;
-    let extra_mounts = mounts::resolve(&pwd, requested_mounts)?;
+    if pwd == account.home {
+        bail!(
+            "cannot run in the home directory {}: the sandbox has its own home; \
+             run yolo in a project directory",
+            pwd.display()
+        );
+    }
+    let extra_mounts = mounts::resolve(&pwd, requested_mounts);
 
     let tmpdir = SandboxTempDir::new()?;
 
@@ -449,7 +443,7 @@ pub fn run(requested_mounts: &[(MountType, PathBuf)], command: &[OsString]) -> R
     let use_direnv = detect_direnv(&pwd);
     let wide_uid_config = uid::detect_wide_uid_support();
 
-    if let Some(ref config) = wide_uid_config {
+    if let Some(config) = &wide_uid_config {
         fs::write(
             etc_dir.join("subuid"),
             gen_subid_content(&account.user, account.uid, config.uid_range.count),
@@ -479,19 +473,15 @@ pub fn run(requested_mounts: &[(MountType, PathBuf)], command: &[OsString]) -> R
         entrypoint,
         usrbinenv,
         binsh,
+        terminal_vars,
+        wide_uid: wide_uid_config.is_some(),
+        use_direnv,
     };
 
-    let bwrap_args = build_bwrap_args(
-        &ctx,
-        &optional_mounts,
-        &extra_mounts,
-        &terminal_vars,
-        wide_uid_config.is_some(),
-        use_direnv,
-        command,
-    );
+    let mounts = sandbox_mounts(&ctx, optional_mounts, extra_mounts)?;
+    let bwrap_args = build_bwrap_args(&ctx, mounts, command);
 
-    if let Some(ref config) = wide_uid_config {
+    if let Some(config) = &wide_uid_config {
         bwrap::run_wide_uid(&bwrap_args, config, tmpdir.path())
     } else {
         bwrap::run_simple(&bwrap_args)
@@ -515,11 +505,35 @@ mod tests {
             entrypoint: PathBuf::from("/nix/store/fake-entrypoint/bin/sandbox-entrypoint"),
             usrbinenv: None,
             binsh: None,
+            terminal_vars: Vec::new(),
+            wide_uid: false,
+            use_direnv: false,
         }
     }
 
+    fn default_mounts(ctx: &SandboxContext) -> Vec<Mount> {
+        sandbox_mounts(ctx, vec![], vec![]).unwrap()
+    }
+
+    /// Compares mounts without their names, which only error messages use.
+    #[track_caller]
+    fn assert_has_mounts(mounts: &[Mount], expected: impl IntoIterator<Item = Mount>) {
+        for mount in expected {
+            assert!(
+                mounts
+                    .iter()
+                    .any(|m| m.dst == mount.dst && m.op == mount.op),
+                "missing {mount:?}"
+            );
+        }
+    }
+
+    fn has_mount_at(mounts: &[Mount], dst: &str) -> bool {
+        mounts.iter().any(|m| m.dst == Path::new(dst))
+    }
+
     fn default_args(ctx: &SandboxContext) -> Vec<OsString> {
-        build_bwrap_args(ctx, &[], &[], &[], false, false, &["bash".into()])
+        build_bwrap_args(ctx, vec![], vec!["bash".into()])
     }
 
     fn has_triple(
@@ -538,34 +552,27 @@ mod tests {
     }
 
     #[test]
-    fn bwrap_args_nix_store_mounts() {
-        let ctx = test_ctx();
-        let args = default_args(&ctx);
-        assert!(has_triple(&args, "--ro-bind", "/nix/store", "/nix/store"));
-        assert!(has_triple(
-            &args,
-            "--ro-bind",
-            "/nix/var/nix/db",
-            "/nix/var/nix/db"
-        ));
-        assert!(has_triple(
-            &args,
-            "--bind",
-            "/nix/var/nix/daemon-socket",
-            "/nix/var/nix/daemon-socket"
-        ));
+    fn mounts_nix_store() {
+        assert_has_mounts(
+            &default_mounts(&test_ctx()),
+            [
+                Mount::bind_in_place(BindKind::ReadOnly, "/nix/store"),
+                Mount::bind_in_place(BindKind::ReadOnly, "/nix/var/nix/db"),
+                Mount::bind_in_place(BindKind::ReadWrite, "/nix/var/nix/daemon-socket"),
+            ],
+        );
     }
 
     #[test]
-    fn bwrap_args_profile_mount() {
-        let ctx = test_ctx();
-        let args = default_args(&ctx);
-        assert!(has_triple(
-            &args,
-            "--ro-bind",
-            "/nix/store/fake-profile",
-            "/run/current-system/sw"
-        ));
+    fn mounts_profile() {
+        assert_has_mounts(
+            &default_mounts(&test_ctx()),
+            [Mount::bind(
+                BindKind::ReadOnly,
+                "/nix/store/fake-profile",
+                "/run/current-system/sw",
+            )],
+        );
     }
 
     #[test]
@@ -580,38 +587,38 @@ mod tests {
     }
 
     #[test]
-    fn bwrap_args_etc_and_home() {
-        let ctx = test_ctx();
-        let args = default_args(&ctx);
-        assert!(has_triple(&args, "--bind", "/tmp/sandbox/etc", "/etc"));
-        assert!(has_triple(
-            &args,
-            "--bind",
-            "/tmp/sandbox/home",
-            "/home/testuser"
-        ));
+    fn mounts_etc_and_home() {
+        assert_has_mounts(
+            &default_mounts(&test_ctx()),
+            [
+                Mount::bind(BindKind::ReadWrite, "/tmp/sandbox/etc", "/etc"),
+                Mount::bind(BindKind::ReadWrite, "/tmp/sandbox/home", "/home/testuser"),
+            ],
+        );
     }
 
     #[test]
-    fn bwrap_args_proc_dev_tmpfs() {
-        let ctx = test_ctx();
-        let args = default_args(&ctx);
-        assert!(has_pair(&args, "--proc", "/proc"));
-        assert!(has_pair(&args, "--dev", "/dev"));
-        assert!(has_pair(&args, "--tmpfs", "/tmp"));
-        assert!(has_pair(&args, "--tmpfs", "/var/tmp"));
+    fn mounts_proc_dev_tmpfs() {
+        assert_has_mounts(
+            &default_mounts(&test_ctx()),
+            [
+                Mount::new("/proc", MountOp::Proc),
+                Mount::new("/dev", MountOp::Dev),
+                Mount::new("/tmp", MountOp::Tmpfs),
+                Mount::new("/var/tmp", MountOp::Tmpfs),
+            ],
+        );
     }
 
     #[test]
-    fn bwrap_args_pwd_bind() {
-        let ctx = test_ctx();
-        let args = default_args(&ctx);
-        assert!(has_triple(
-            &args,
-            "--bind",
-            "/home/testuser/project",
-            "/home/testuser/project"
-        ));
+    fn mounts_pwd_bind() {
+        assert_has_mounts(
+            &default_mounts(&test_ctx()),
+            [Mount::bind_in_place(
+                BindKind::ReadWrite,
+                "/home/testuser/project",
+            )],
+        );
     }
 
     #[test]
@@ -619,7 +626,7 @@ mod tests {
         let mut ctx = test_ctx();
         ctx.home = PathBuf::from(OsStr::from_bytes(b"/home/caf\xe9"));
         ctx.pwd = PathBuf::from(OsStr::from_bytes(b"/home/caf\xe9/project"));
-        let args = default_args(&ctx);
+        let args = build_bwrap_args(&ctx, default_mounts(&ctx), vec!["bash".into()]);
         assert!(has_triple(&args, "--bind", &ctx.pwd, &ctx.pwd));
         assert!(has_pair(&args, "--chdir", &ctx.pwd));
         assert!(has_triple(&args, "--bind", "/tmp/sandbox/home", &ctx.home));
@@ -633,77 +640,37 @@ mod tests {
     }
 
     #[test]
-    fn bwrap_args_data_dir_mounts() {
-        let ctx = test_ctx();
-        let args = default_args(&ctx);
-        assert!(has_triple(
-            &args,
-            "--bind",
-            "/tmp/sandbox/data/claude",
-            "/home/testuser/.claude"
-        ));
-        assert!(has_triple(
-            &args,
-            "--bind",
-            "/tmp/sandbox/data/codex",
-            "/home/testuser/.codex"
-        ));
-        assert!(has_triple(
-            &args,
-            "--bind",
-            "/tmp/sandbox/data/pi",
-            "/home/testuser/.pi"
-        ));
-        assert!(has_triple(
-            &args,
-            "--bind",
-            "/tmp/sandbox/data/ralphex",
-            "/home/testuser/.config/ralphex"
-        ));
-        assert!(has_triple(
-            &args,
-            "--bind",
-            "/tmp/sandbox/data/gh",
-            "/home/testuser/.config/gh"
-        ));
-        assert!(has_triple(
-            &args,
-            "--bind",
-            "/tmp/sandbox/data/revdiff",
-            "/home/testuser/.config/revdiff"
-        ));
-        assert!(has_triple(
-            &args,
-            "--bind",
-            "/tmp/sandbox/data/revmux",
-            "/home/testuser/.config/revmux"
-        ));
-        assert!(has_triple(
-            &args,
-            "--bind",
-            "/tmp/sandbox/data/sops-age",
-            "/home/testuser/.config/sops/age"
-        ));
-        assert!(has_triple(
-            &args,
-            "--bind",
-            "/tmp/sandbox/data/containers",
-            "/home/testuser/.local/share/containers"
-        ));
+    fn mounts_data_dir() {
+        let expected = [
+            ("claude", ".claude"),
+            ("codex", ".codex"),
+            ("pi", ".pi"),
+            ("ralphex", ".config/ralphex"),
+            ("gh", ".config/gh"),
+            ("revdiff", ".config/revdiff"),
+            ("revmux", ".config/revmux"),
+            ("sops-age", ".config/sops/age"),
+            ("containers", ".local/share/containers"),
+        ]
+        .map(|(subdir, target)| {
+            Mount::bind(
+                BindKind::ReadWrite,
+                Path::new("/tmp/sandbox/data").join(subdir),
+                Path::new("/home/testuser").join(target),
+            )
+        });
+        assert_has_mounts(&default_mounts(&test_ctx()), expected);
     }
 
     #[test]
     fn prepare_data_dir_creates_every_mount_source() {
         let data_dir = tempfile::tempdir().unwrap();
         prepare_data_dir(data_dir.path()).unwrap();
-        let args = persistent_state_mounts(Path::new("/home/testuser"), data_dir.path());
-        for mount in args.chunks(3) {
-            assert!(mount[0] == "--bind" || mount[0] == "--ro-bind");
-            assert!(
-                Path::new(&mount[1]).exists(),
-                "missing mount source {}",
-                mount[1].display()
-            );
+        for mount in persistent_state_mounts(Path::new("/home/testuser"), data_dir.path()) {
+            let MountOp::Bind { src, .. } = &mount.op else {
+                panic!("{mount} is not a bind");
+            };
+            assert!(src.exists(), "missing mount source {}", src.display());
         }
     }
 
@@ -718,52 +685,54 @@ mod tests {
     }
 
     #[test]
-    fn bwrap_args_readonly_config_mounts() {
-        let ctx = test_ctx();
-        let args = default_args(&ctx);
-        assert!(has_triple(
-            &args,
-            "--ro-bind",
-            "/tmp/sandbox/data/git",
-            "/home/testuser/.config/git"
-        ));
-        assert!(has_triple(
-            &args,
-            "--ro-bind",
-            "/tmp/sandbox/data/ssh",
-            "/home/testuser/.ssh"
-        ));
+    fn mounts_readonly_config() {
+        assert_has_mounts(
+            &default_mounts(&test_ctx()),
+            [
+                Mount::bind(
+                    BindKind::ReadOnly,
+                    "/tmp/sandbox/data/git",
+                    "/home/testuser/.config/git",
+                ),
+                Mount::bind(
+                    BindKind::ReadOnly,
+                    "/tmp/sandbox/data/ssh",
+                    "/home/testuser/.ssh",
+                ),
+            ],
+        );
     }
 
     #[test]
-    fn bwrap_args_ssh_writable_overlays() {
-        let ctx = test_ctx();
-        let args = default_args(&ctx);
-        assert!(has_triple(
-            &args,
-            "--bind",
-            "/tmp/sandbox/data/ssh/known_hosts",
-            "/home/testuser/.ssh/known_hosts"
-        ));
-        assert!(has_triple(
-            &args,
-            "--bind",
-            "/tmp/sandbox/data/ssh/allowed_signers",
-            "/home/testuser/.ssh/allowed_signers"
-        ));
+    fn mounts_ssh_writable_overlays() {
+        assert_has_mounts(
+            &default_mounts(&test_ctx()),
+            [
+                Mount::bind(
+                    BindKind::ReadWrite,
+                    "/tmp/sandbox/data/ssh/known_hosts",
+                    "/home/testuser/.ssh/known_hosts",
+                ),
+                Mount::bind(
+                    BindKind::ReadWrite,
+                    "/tmp/sandbox/data/ssh/allowed_signers",
+                    "/home/testuser/.ssh/allowed_signers",
+                ),
+            ],
+        );
     }
 
     #[test]
     fn bwrap_args_environment() {
-        let ctx = test_ctx();
-        let term_vars = vec![
+        let mut ctx = test_ctx();
+        ctx.terminal_vars = vec![
             ("TERM".into(), "xterm-256color".into()),
             (
                 "YOLO_HOST_TERMINFO_DIRS".into(),
                 "/nix/store/aaa-share-terminfo:/nix/store/bbb-share-terminfo".into(),
             ),
         ];
-        let args = build_bwrap_args(&ctx, &[], &[], &term_vars, false, false, &["bash".into()]);
+        let args = default_args(&ctx);
         assert!(args.contains(&"--clearenv".into()));
         assert!(has_triple(&args, "--setenv", "HOME", "/home/testuser"));
         assert!(has_triple(&args, "--setenv", "USER", "testuser"));
@@ -784,9 +753,9 @@ mod tests {
 
     #[test]
     fn bwrap_args_no_terminfo_dirs() {
-        let ctx = test_ctx();
-        let term_vars = vec![("TERM".into(), "xterm-256color".into())];
-        let args = build_bwrap_args(&ctx, &[], &[], &term_vars, false, false, &["bash".into()]);
+        let mut ctx = test_ctx();
+        ctx.terminal_vars = vec![("TERM".into(), "xterm-256color".into())];
+        let args = default_args(&ctx);
         assert!(has_triple(&args, "--setenv", "TERM", "xterm-256color"));
         assert!(!args.iter().any(|a| a == "YOLO_HOST_TERMINFO_DIRS"));
     }
@@ -804,8 +773,9 @@ mod tests {
 
     #[test]
     fn bwrap_args_wide_uid_flags() {
-        let ctx = test_ctx();
-        let args = build_bwrap_args(&ctx, &[], &[], &[], true, false, &["bash".into()]);
+        let mut ctx = test_ctx();
+        ctx.wide_uid = true;
+        let args = default_args(&ctx);
         assert!(args.contains(&"--unshare-user".into()));
         assert!(has_pair(&args, "--cap-add", "CAP_SETUID"));
         assert!(has_pair(&args, "--cap-add", "CAP_SETGID"));
@@ -820,9 +790,10 @@ mod tests {
 
     #[test]
     fn bwrap_args_direnv_flag() {
-        let ctx = test_ctx();
-        let with = build_bwrap_args(&ctx, &[], &[], &[], false, true, &["bash".into()]);
+        let mut ctx = test_ctx();
         let without = default_args(&ctx);
+        ctx.use_direnv = true;
+        let with = default_args(&ctx);
         assert!(with.contains(&"--direnv".into()));
         assert!(!without.contains(&"--direnv".into()));
     }
@@ -832,12 +803,8 @@ mod tests {
         let ctx = test_ctx();
         let args = build_bwrap_args(
             &ctx,
-            &[],
-            &[],
-            &[],
-            false,
-            false,
-            &["bash".into(), "-c".into(), "echo hi".into()],
+            vec![],
+            vec!["bash".into(), "-c".into(), "echo hi".into()],
         );
         let len = args.len();
         assert_eq!(args[len - 3], "bash");
@@ -846,185 +813,33 @@ mod tests {
     }
 
     #[test]
-    fn bwrap_args_optional_mounts() {
-        let ctx = test_ctx();
-        let mounts = vec![
-            (MountType::RoBind, "/sys/fs/cgroup"),
-            (MountType::DevBind, "/dev/net/tun"),
-        ];
-        let args = build_bwrap_args(&ctx, &mounts, &[], &[], false, false, &["bash".into()]);
-        assert!(has_triple(
-            &args,
-            "--ro-bind",
-            "/sys/fs/cgroup",
-            "/sys/fs/cgroup"
-        ));
-        assert!(has_triple(
-            &args,
-            "--dev-bind",
-            "/dev/net/tun",
-            "/dev/net/tun"
-        ));
-    }
-
-    #[test]
-    fn bwrap_args_binfmt_mounts() {
-        let ctx = test_ctx();
-        let mounts = vec![
-            (MountType::RoBind, "/run/binfmt"),
-            (MountType::RoBind, "/proc/sys/fs/binfmt_misc"),
-        ];
-        let args = build_bwrap_args(&ctx, &mounts, &[], &[], false, false, &["bash".into()]);
-        assert!(has_triple(&args, "--ro-bind", "/run/binfmt", "/run/binfmt"));
-        assert!(has_triple(
-            &args,
-            "--ro-bind",
-            "/proc/sys/fs/binfmt_misc",
-            "/proc/sys/fs/binfmt_misc"
-        ));
-    }
-
-    #[test]
-    fn bwrap_args_binfmt_misc_after_proc() {
-        let ctx = test_ctx();
-        let mounts = vec![(MountType::RoBind, "/proc/sys/fs/binfmt_misc")];
-        let args = build_bwrap_args(&ctx, &mounts, &[], &[], false, false, &["bash".into()]);
-        let proc_pos = args
-            .windows(2)
-            .position(|w| w[0] == "--proc" && w[1] == "/proc")
-            .unwrap();
-        let binfmt_pos = args
-            .windows(3)
-            .position(|w| {
-                w[0] == "--ro-bind"
-                    && w[1] == "/proc/sys/fs/binfmt_misc"
-                    && w[2] == "/proc/sys/fs/binfmt_misc"
-            })
-            .unwrap();
-        assert!(binfmt_pos > proc_pos);
-    }
-
-    fn args_with_extra(ctx: &SandboxContext, extra_mounts: &[ExtraMount]) -> Vec<OsString> {
-        build_bwrap_args(ctx, &[], extra_mounts, &[], false, false, &["bash".into()])
-    }
-
-    fn extra(kind: MountType, path: &str) -> ExtraMount {
-        ExtraMount {
-            kind,
-            path: PathBuf::from(path),
-            typed: PathBuf::from(path),
-        }
-    }
-
-    fn pair_pos(args: &[OsString], a: impl AsRef<OsStr>, b: impl AsRef<OsStr>) -> usize {
-        let (a, b) = (a.as_ref(), b.as_ref());
-        args.windows(2)
-            .position(|w| w[0] == a && w[1] == b)
-            .unwrap_or_else(|| panic!("missing {a:?} {b:?}"))
-    }
-
-    fn triple_pos(
-        args: &[OsString],
-        a: impl AsRef<OsStr>,
-        b: impl AsRef<OsStr>,
-        c: impl AsRef<OsStr>,
-    ) -> usize {
-        let (a, b, c) = (a.as_ref(), b.as_ref(), c.as_ref());
-        args.windows(3)
-            .position(|w| w[0] == a && w[1] == b && w[2] == c)
-            .unwrap_or_else(|| panic!("missing {a:?} {b:?} {c:?}"))
-    }
-
-    #[test]
-    fn bwrap_args_extra_mount_flag_per_kind() {
-        let ctx = test_ctx();
-        let args = args_with_extra(
-            &ctx,
-            &[
-                extra(MountType::RoBind, "/srv/ro"),
-                extra(MountType::Bind, "/srv/rw"),
-                extra(MountType::DevBind, "/dev/dri"),
-            ],
-        );
-        assert!(has_triple(&args, "--ro-bind", "/srv/ro", "/srv/ro"));
-        assert!(has_triple(&args, "--bind", "/srv/rw", "/srv/rw"));
-        assert!(has_triple(&args, "--dev-bind", "/dev/dri", "/dev/dri"));
-    }
-
-    #[test]
-    fn bwrap_args_without_extra_mounts_project_follows_tmpfs() {
-        let ctx = test_ctx();
-        let args = default_args(&ctx);
-        let var_tmp = pair_pos(&args, "--tmpfs", "/var/tmp");
-        assert_eq!(
-            args[var_tmp + 2..var_tmp + 5],
-            ["--bind", "/home/testuser/project", "/home/testuser/project"]
-        );
-    }
-
-    #[test]
-    fn bwrap_args_extra_mounts_add_only_their_triples() {
-        let ctx = test_ctx();
-        let extra_mounts = [
-            extra(MountType::RoBind, "/srv/a"),
-            extra(MountType::Bind, "/srv/b"),
-        ];
-        let mut args = args_with_extra(&ctx, &extra_mounts);
-        let start = triple_pos(&args, "--ro-bind", "/srv/a", "/srv/a");
-        args.drain(start..start + 3 * extra_mounts.len());
-        assert_eq!(args, default_args(&ctx));
-    }
-
-    #[test]
-    fn bwrap_args_extra_mounts_position() {
-        let ctx = test_ctx();
-        let args = args_with_extra(
-            &ctx,
-            &[
-                extra(MountType::Bind, "/srv/c"),
-                extra(MountType::RoBind, "/srv/a"),
-                extra(MountType::DevBind, "/srv/b"),
-            ],
-        );
-        let first = triple_pos(&args, "--bind", "/srv/c", "/srv/c");
-        let second = triple_pos(&args, "--ro-bind", "/srv/a", "/srv/a");
-        let third = triple_pos(&args, "--dev-bind", "/srv/b", "/srv/b");
-        assert_eq!(second, first + 3);
-        assert_eq!(third, second + 3);
-
-        let home = triple_pos(&args, "--bind", "/tmp/sandbox/home", "/home/testuser");
-        let tmp = pair_pos(&args, "--tmpfs", "/tmp");
-        let var_tmp = pair_pos(&args, "--tmpfs", "/var/tmp");
-        assert!(home < first);
-        assert!(tmp < first);
-        assert!(var_tmp < first);
-
-        let project = triple_pos(
-            &args,
-            "--bind",
-            "/home/testuser/project",
-            "/home/testuser/project",
-        );
-        let state = persistent_state_mounts(&ctx.home, &ctx.data_dir);
-        let first_state = triple_pos(&args, &state[0], &state[1], &state[2]);
-        assert!(third < project);
-        assert!(third < first_state);
-    }
-
-    #[test]
-    fn bwrap_args_optional_mounts_precede_extra_mounts() {
-        let ctx = test_ctx();
+    fn bwrap_args_start_with_the_mounts() {
         let args = build_bwrap_args(
-            &ctx,
-            &[(MountType::RoBind, "/sys/fs/cgroup")],
-            &[extra(MountType::Bind, "/srv/a")],
-            &[],
-            false,
-            false,
-            &["true".into()],
+            &test_ctx(),
+            vec![Mount::new("/tmp", MountOp::Tmpfs)],
+            vec!["bash".into()],
         );
-        let optional = triple_pos(&args, "--ro-bind", "/sys/fs/cgroup", "/sys/fs/cgroup");
-        assert!(optional < triple_pos(&args, "--bind", "/srv/a", "/srv/a"));
+        assert_eq!(args[..2], ["--tmpfs", "/tmp"]);
+    }
+
+    #[test]
+    fn mounts_keep_optional_mounts() {
+        let optional = vec![
+            Mount::bind_in_place(BindKind::ReadOnly, "/sys/fs/cgroup"),
+            Mount::bind_in_place(BindKind::Device, "/dev/net/tun"),
+        ];
+        let mounts = sandbox_mounts(&test_ctx(), optional.clone(), vec![]).unwrap();
+        assert_has_mounts(&mounts, optional);
+    }
+
+    #[test]
+    fn conflict_names_the_project_directory() {
+        let mut ctx = test_ctx();
+        ctx.pwd = PathBuf::from("/tmp");
+        let err = sandbox_mounts(&ctx, vec![], vec![])
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("the project directory /tmp"), "{err}");
     }
 
     #[test]
@@ -1189,60 +1004,35 @@ mod tests {
     }
 
     #[test]
-    fn bwrap_args_usrbinenv_symlink_when_set() {
+    fn mounts_usrbinenv_symlink_when_set() {
         let mut ctx = test_ctx();
-        ctx.usrbinenv = Some(PathBuf::from("/nix/store/fake-coreutils/bin/env"));
-        let args = default_args(&ctx);
-        assert!(has_triple(
-            &args,
-            "--symlink",
-            "/nix/store/fake-coreutils/bin/env",
-            "/usr/bin/env"
-        ));
-        let symlink_pos = args.iter().position(|a| a == "--symlink").unwrap();
-        let sep_pos = args.iter().position(|a| a == "--").unwrap();
-        assert!(symlink_pos < sep_pos);
-    }
-
-    #[test]
-    fn bwrap_args_usrbinenv_omitted_when_none() {
-        let ctx = test_ctx();
-        let args = default_args(&ctx);
-        assert!(
-            !args
-                .windows(3)
-                .any(|w| w[0] == "--symlink" && w[2] == "/usr/bin/env")
+        let target = PathBuf::from("/nix/store/fake-coreutils/bin/env");
+        ctx.usrbinenv = Some(target.clone());
+        assert_has_mounts(
+            &default_mounts(&ctx),
+            [Mount::new("/usr/bin/env", MountOp::Symlink { target })],
         );
     }
 
     #[test]
-    fn bwrap_args_binsh_symlink_when_set() {
-        let mut ctx = test_ctx();
-        ctx.binsh = Some(PathBuf::from("/nix/store/fake-bash-interactive/bin/sh"));
-        let args = default_args(&ctx);
-        assert!(has_triple(
-            &args,
-            "--symlink",
-            "/nix/store/fake-bash-interactive/bin/sh",
-            "/bin/sh"
-        ));
-        let symlink_pos = args
-            .windows(3)
-            .position(|w| w[0] == "--symlink" && w[2] == "/bin/sh")
-            .unwrap();
-        let sep_pos = args.iter().position(|a| a == "--").unwrap();
-        assert!(symlink_pos < sep_pos);
+    fn mounts_usrbinenv_omitted_when_none() {
+        assert!(!has_mount_at(&default_mounts(&test_ctx()), "/usr/bin/env"));
     }
 
     #[test]
-    fn bwrap_args_binsh_omitted_when_none() {
-        let ctx = test_ctx();
-        let args = default_args(&ctx);
-        assert!(
-            !args
-                .windows(3)
-                .any(|w| w[0] == "--symlink" && w[2] == "/bin/sh")
+    fn mounts_binsh_symlink_when_set() {
+        let mut ctx = test_ctx();
+        let target = PathBuf::from("/nix/store/fake-bash-interactive/bin/sh");
+        ctx.binsh = Some(target.clone());
+        assert_has_mounts(
+            &default_mounts(&ctx),
+            [Mount::new("/bin/sh", MountOp::Symlink { target })],
         );
+    }
+
+    #[test]
+    fn mounts_binsh_omitted_when_none() {
+        assert!(!has_mount_at(&default_mounts(&test_ctx()), "/bin/sh"));
     }
 
     #[test]
