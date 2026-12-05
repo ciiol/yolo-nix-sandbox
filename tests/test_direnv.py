@@ -23,6 +23,14 @@ def test_direnv_skips_when_not_allowed(yolo, direnv, direnv_env, project_path):
     assert result.returncode != 0, "envrc should not be loaded"
 
 
+def test_direnv_leaves_stdin_to_command(yolo, direnv, direnv_env, project_path):
+    """An .envrc that reads stdin does not consume the command's input."""
+    (project_path / ".envrc").write_text("read -r _ || true\n")
+    direnv("allow", env=direnv_env)
+    result = yolo("cat", env=direnv_env, input="request\n")
+    assert result.stdout == "request\n"
+
+
 def test_direnv_skips_when_denied(yolo, direnv, direnv_env):
     """When .envrc is explicitly denied, envrc variable is not exported."""
     direnv("deny", env=direnv_env)

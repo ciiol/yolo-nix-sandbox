@@ -117,7 +117,7 @@ def yolo_cmd(yolo_bin, project_path, sandbox_env):
     Uses sandbox_env by default. Pass ``env=`` to replace with a custom env.
     """
 
-    def run(*args, check=True, timeout=60, env=None):
+    def run(*args, check=True, timeout=60, env=None, input=None):
         return subprocess.run(
             [yolo_bin, *args],
             capture_output=True,
@@ -126,6 +126,7 @@ def yolo_cmd(yolo_bin, project_path, sandbox_env):
             cwd=project_path,
             env=env or sandbox_env,
             timeout=timeout,
+            input=input,
         )
 
     return run
