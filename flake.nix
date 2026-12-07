@@ -79,7 +79,13 @@
               {
                 nativeBuildInputs = [ pkgs.makeWrapper ];
                 passthru.sandboxEnv = env;
-                meta.mainProgram = "yolo";
+                meta = {
+                  inherit (yolo-unwrapped.meta) description;
+                  homepage = "https://github.com/ciiol/yolo-nix-sandbox";
+                  license = pkgs.lib.licenses.asl20;
+                  platforms = pkgs.lib.platforms.linux;
+                  mainProgram = "yolo";
+                };
               }
               ''
                 makeWrapper ${yolo-unwrapped}/bin/yolo $out/bin/yolo \
