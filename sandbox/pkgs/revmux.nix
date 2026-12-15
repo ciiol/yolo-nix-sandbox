@@ -4,7 +4,7 @@
   fetchFromGitHub,
 }:
 let
-  version = "0.2.8";
+  version = "0.6.0";
 in
 buildGoModule {
   pname = "revmux";
@@ -14,7 +14,7 @@ buildGoModule {
     owner = "umputun";
     repo = "revmux";
     tag = "v${version}";
-    hash = "sha256-dUJSs8DaTgBBEpykhZbN6XX9+3DFwxvhqNShWMSvf7A=";
+    hash = "sha256-pUISqudAeo7GDK6G8JLo3frfP7eA4YJck8UV6U+lyKQ=";
   };
 
   vendorHash = null;
