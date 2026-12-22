@@ -11,8 +11,11 @@ anyhow = "1"
 clap = { version = "4", features = ["derive"] }
 command-fds = "0.3"
 nix = { version = "0.32", features = ["user", "fs"] }
+serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+shellexpand = { version = "3.1.2", default-features = false, features = ["base-0", "path"] }
 tempfile = "3"
+toml = { version = "1", default-features = false, features = ["std", "serde", "parse"] }
 
 [lints.clippy]
 pedantic = "warn"

@@ -1,14 +1,19 @@
+use std::collections::HashMap;
 use std::ffi::OsString;
 use std::fmt;
 use std::path::{Component, Path, PathBuf};
 
 use anyhow::{Result, bail};
+use serde::Deserialize;
 
 /// Ordered from most to least restricted.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Deserialize)]
 pub enum BindKind {
+    #[serde(rename = "ro")]
     ReadOnly,
+    #[serde(rename = "rw")]
     ReadWrite,
+    #[serde(rename = "dev")]
     Device,
 }
 
@@ -29,6 +34,12 @@ pub struct MountRequest {
     pub path: PathBuf,
     /// How error messages refer to the request.
     pub name: String,
+}
+
+impl MountRequest {
+    fn into_mount(self, cwd: &Path) -> Mount {
+        Mount::bind_in_place(self.kind, normalize(&cwd.join(self.path))).named(self.name)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -98,16 +109,25 @@ impl fmt::Display for Mount {
     }
 }
 
-/// Turns the requests into mounts at absolute paths.
+/// Turns layers of requests, from lowest to highest, into mounts at
+/// absolute paths. A path that a higher layer requests drops the lower
+/// layers' mounts at that path.
 ///
 /// Symlinks are not resolved, so each path appears in the sandbox under the
 /// name the user gave it.
-pub fn resolve(cwd: &Path, requested: Vec<MountRequest>) -> Vec<Mount> {
-    requested
+pub fn resolve(cwd: &Path, layers: Vec<Vec<MountRequest>>) -> Vec<Mount> {
+    let mut claimed_by: HashMap<PathBuf, usize> = HashMap::new();
+    layers
         .into_iter()
-        .map(|MountRequest { kind, path, name }| {
-            Mount::bind_in_place(kind, normalize(&cwd.join(path))).named(name)
+        .enumerate()
+        .rev()
+        .flat_map(|(index, layer)| {
+            layer
+                .into_iter()
+                .map(move |request| (index, request.into_mount(cwd)))
         })
+        .filter(|(index, mount)| *claimed_by.entry(mount.dst.clone()).or_insert(*index) == *index)
+        .map(|(_, mount)| mount)
         .collect()
 }
 
@@ -167,7 +187,9 @@ mod tests {
     const CWD: &str = "/home/u/project";
 
     fn resolve_one(request: MountRequest) -> Mount {
-        let [mount] = resolve(Path::new(CWD), vec![request]).try_into().unwrap();
+        let [mount] = resolve(Path::new(CWD), vec![vec![request]])
+            .try_into()
+            .unwrap();
         mount
     }
 
@@ -340,5 +362,59 @@ mod tests {
             name: "--rw x".into(),
         });
         assert_eq!(mount.to_string(), "--rw x");
+    }
+
+    fn request(kind: BindKind, path: &str) -> MountRequest {
+        MountRequest {
+            kind,
+            path: path.into(),
+            name: format!("{kind:?} {path}"),
+        }
+    }
+
+    /// The resolved mounts, sorted, since `arrange` orders them.
+    fn resolved(layers: Vec<Vec<MountRequest>>) -> Vec<(PathBuf, BindKind, String)> {
+        let mut resolved: Vec<_> = resolve(Path::new(CWD), layers)
+            .into_iter()
+            .map(|mount| {
+                let name = mount.to_string();
+                match mount.op {
+                    MountOp::Bind { kind, .. } => (mount.dst, kind, name),
+                    op => panic!("unexpected {op:?}"),
+                }
+            })
+            .collect();
+        resolved.sort();
+        resolved
+    }
+
+    #[test]
+    fn higher_layer_overrides_lower_one() {
+        use BindKind::{ReadOnly, ReadWrite};
+        for (low, high) in [(ReadOnly, ReadWrite), (ReadWrite, ReadOnly)] {
+            assert_eq!(
+                resolved(vec![
+                    vec![request(low, "/x"), request(low, "/y")],
+                    vec![request(high, "/x")],
+                ]),
+                [
+                    ("/x".into(), high, format!("{high:?} /x")),
+                    ("/y".into(), low, format!("{low:?} /y")),
+                ],
+                "{low:?} below {high:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn spellings_of_one_path_are_one_path() {
+        use BindKind::{ReadOnly, ReadWrite};
+        assert_eq!(
+            resolved(vec![
+                vec![request(ReadWrite, "/home/u/project/x")],
+                vec![request(ReadOnly, "./x/")],
+            ]),
+            [("/home/u/project/x".into(), ReadOnly, "ReadOnly ./x/".into())]
+        );
     }
 }
