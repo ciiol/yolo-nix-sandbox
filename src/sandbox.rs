@@ -34,6 +34,15 @@ fn sandbox_env_path_optional(name: &str) -> Option<PathBuf> {
     parse_optional_env_path(env::var_os(name))
 }
 
+/// The XDG base directory that a variable with `value` sets, or `default`
+/// under `home` when the variable is unset, empty or relative. The XDG Base
+/// Directory specification makes a relative value invalid.
+fn xdg_base_dir(value: Option<OsString>, home: &Path, default: &str) -> PathBuf {
+    parse_optional_env_path(value)
+        .filter(|dir| dir.is_absolute())
+        .unwrap_or_else(|| home.join(default))
+}
+
 /// Holds the sandbox's /etc and home. Processes in the sandbox can leave
 /// directories without owner write permission, which `remove_dir_all`
 /// cannot empty, so drop restores owner permissions first.
@@ -430,11 +439,8 @@ pub fn run(requested_mounts: Vec<MountRequest>, command: Vec<OsString>) -> Resul
     let home_dir = tmpdir.path().join("home");
     fs::create_dir(&home_dir).context("failed to create home dir")?;
 
-    let data_home = match env::var_os("XDG_DATA_HOME") {
-        Some(dir) if !dir.is_empty() => PathBuf::from(dir),
-        _ => account.home.join(".local/share"),
-    };
-    let data_dir = data_home.join("yolo");
+    let data_dir =
+        xdg_base_dir(env::var_os("XDG_DATA_HOME"), &account.home, ".local/share").join("yolo");
     prepare_data_dir(&data_dir)?;
 
     std::os::unix::fs::symlink(".claude/.claude.json", home_dir.join(".claude.json"))
@@ -1042,6 +1048,22 @@ mod tests {
         assert_eq!(
             parse_optional_env_path(Some("/nix/store/x/bin/env".into())),
             Some(PathBuf::from("/nix/store/x/bin/env"))
+        );
+    }
+
+    #[test]
+    fn xdg_base_dir_ignores_unset_empty_and_relative_values() {
+        let home = Path::new("/home/u");
+        for value in [None, Some(""), Some("config")] {
+            assert_eq!(
+                xdg_base_dir(value.map(OsString::from), home, ".config"),
+                Path::new("/home/u/.config"),
+                "{value:?}"
+            );
+        }
+        assert_eq!(
+            xdg_base_dir(Some("/xdg/config".into()), home, ".config"),
+            Path::new("/xdg/config")
         );
     }
 }
