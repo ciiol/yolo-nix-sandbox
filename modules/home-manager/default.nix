@@ -1,6 +1,12 @@
-{ config, lib, ... }:
+{
+  config,
+  lib,
+  pkgs,
+  ...
+}:
 let
   cfg = config.programs.yolo;
+  tomlFormat = pkgs.formats.toml { };
 in
 {
   imports = [
@@ -36,6 +42,27 @@ in
         {file}`/etc/hosts`. Options that write a replaced file have no effect.
       '';
     };
+    settings = lib.mkOption {
+      inherit (tomlFormat) type;
+      default = { };
+      example = lib.literalExpression ''
+        {
+          mounts = {
+            "~/.cache/sccache" = "rw";
+            "$XDG_RUNTIME_DIR/pipewire-0" = "rw";
+          };
+          under."~/dev/nix".mounts = {
+            "~/dev" = "ro";
+          };
+        }
+      '';
+      description = ''
+        Configuration written to {file}`$XDG_CONFIG_HOME/yolo/config.toml`.
+        With the default, no file is written. Yolo also reads the `*.toml`
+        files in {file}`$XDG_CONFIG_HOME/yolo/config.d/`, where hand-written
+        settings go.
+      '';
+    };
     host.enable = lib.mkOption {
       type = lib.types.bool;
       default = true;
@@ -50,5 +77,8 @@ in
 
   config = lib.mkIf cfg.enable {
     home.packages = [ cfg.package ];
+    xdg.configFile."yolo/config.toml" = lib.mkIf (cfg.settings != { }) {
+      source = tomlFormat.generate "yolo-config" cfg.settings;
+    };
   };
 }
