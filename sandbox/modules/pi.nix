@@ -27,6 +27,7 @@ let
 in
 {
   options.programs.pi-coding-agent = {
+    enable = lib.mkEnableOption "pi-coding-agent";
     skipVersionCheck = lib.mkOption {
       type = lib.types.bool;
       default = true;
@@ -47,7 +48,9 @@ in
     };
   };
 
-  config.environment.systemPackages = [
-    (if env == { } then pkgs.pi-coding-agent else wrappedPi)
-  ];
+  config = lib.mkIf cfg.enable {
+    environment.systemPackages = [
+      (if env == { } then pkgs.pi-coding-agent else wrappedPi)
+    ];
+  };
 }

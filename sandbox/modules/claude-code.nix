@@ -22,6 +22,7 @@ let
 in
 {
   options.programs.claude-code = {
+    enable = lib.mkEnableOption "Claude Code";
     plugins = lib.mkOption {
       type = lib.types.listOf lib.types.package;
       default = [ ];
@@ -29,7 +30,7 @@ in
     };
   };
 
-  config = {
+  config = lib.mkIf cfg.enable {
     nixpkgs.config.allowUnfreePredicate = pkg: builtins.elem (lib.getName pkg) [ "claude-code" ];
 
     # By default Claude Code keeps .claude.json in the home directory, outside

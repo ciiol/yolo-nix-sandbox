@@ -64,6 +64,64 @@ in
     ];
   };
 
+  testDisabledToolsKeepOnlyExplicitOnes =
+    let
+      inherit
+        (homeConfig {
+          modules = [
+            {
+              programs.yolo.tools = {
+                enable = false;
+                ralphex.enable = true;
+              };
+            }
+          ];
+        })
+        programs
+        ;
+      packages = map lib.getName programs.yolo.package.sandboxConfig.environment.systemPackages;
+    in
+    {
+      expr = {
+        commands = lib.attrNames programs.yolo.baseConfig.commands;
+        hasRalphex = lib.elem "ralphex" packages;
+        hasCodex = lib.elem "codex" packages;
+      };
+      expected = {
+        commands = [ "ralphex" ];
+        hasRalphex = true;
+        hasCodex = false;
+      };
+    };
+
+  testDisabledStateKeepsOnlyExplicitOnes =
+    let
+      inherit
+        (homeConfig {
+          modules = [
+            {
+              programs.yolo.state = {
+                enable = false;
+                ssh.enable = true;
+              };
+            }
+          ];
+        })
+        programs
+        ;
+      inherit (programs.yolo.baseConfig) state;
+    in
+    {
+      expr = {
+        hasSsh = state ? "~/.ssh";
+        hasGh = state ? "~/.config/gh";
+      };
+      expected = {
+        hasSsh = true;
+        hasGh = false;
+      };
+    };
+
   testGitCarriesOnlyIdentityByDefault = {
     expr = removeAttrs (gitConfig {
       modules = [
