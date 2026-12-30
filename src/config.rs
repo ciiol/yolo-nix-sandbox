@@ -8,13 +8,14 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, anyhow, bail};
 use serde::Deserialize;
 
-use crate::mounts::{BindKind, MountRequest};
+use crate::definitions::{Definition, Definitions, OrFalse};
+use crate::mounts::BindKind;
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Settings {
     #[serde(default)]
-    mounts: BTreeMap<String, BindKind>,
+    mounts: BTreeMap<String, OrFalse<BindKind>>,
     #[serde(default)]
     under: BTreeMap<String, Section>,
 }
@@ -24,7 +25,7 @@ struct Settings {
 #[serde(deny_unknown_fields)]
 struct Section {
     #[serde(default)]
-    mounts: BTreeMap<String, BindKind>,
+    mounts: BTreeMap<String, OrFalse<BindKind>>,
 }
 
 #[derive(Debug)]
@@ -33,15 +34,15 @@ struct File {
     settings: Settings,
 }
 
-/// The settings of every file in the config directory.
+/// The settings of config files, from the lowest priority to the highest.
 #[derive(Debug)]
 pub struct Config {
     files: Vec<File>,
 }
 
 impl Config {
-    /// Reads `config.toml` and `config.d/*.toml` in `dir`. A missing file or
-    /// directory holds no settings.
+    /// Reads `config.toml` and then `config.d/*.toml`, sorted by name, in
+    /// `dir`. A missing file or directory holds no settings.
     pub fn load(dir: &Path) -> Result<Self> {
         let mut paths = vec![dir.join("config.toml")];
         let config_d = dir.join("config.d");
@@ -81,65 +82,59 @@ impl Config {
         Ok(Self { files })
     }
 
-    /// The mount layers that apply in the project directory `project`, from
-    /// lowest to highest: the top level, then one layer per `under` directory
-    /// that contains `project`, from the shortest directory to the longest.
+    /// The mounts defined for the project directory `project`. Those of
+    /// the top level have the lowest priority, followed by those of each
+    /// `under` directory that contains `project`, from the shortest directory
+    /// to the longest. The order of the files decides within each of these.
     ///
-    /// `project` must have no symlinks in it. `var` looks up the variables
+    /// `project` must be a canonical path. `var` looks up the variables
     /// that the paths refer to.
-    pub fn mount_layers(
-        &self,
+    pub fn mounts(
+        self,
         home: &Path,
         project: &Path,
         var: impl Fn(&str) -> Option<OsString>,
-    ) -> Result<Vec<Vec<MountRequest>>> {
+    ) -> Result<Definitions<PathBuf, BindKind>> {
         let mut top = Vec::new();
-        let mut under: BTreeMap<PathBuf, Vec<MountRequest>> = BTreeMap::new();
-        for file in &self.files {
-            let settings = &file.settings;
-            top.extend(requests(&file.path, "", &settings.mounts, home, &var)?);
-            for (key, section) in &settings.under {
-                let prefix = format!("under.{key:?}.");
-                let requests = requests(&file.path, &prefix, &section.mounts, home, &var)?;
-                let dir = expand(key, home, &var)
+        let mut under: BTreeMap<PathBuf, Definitions<PathBuf, BindKind>> = BTreeMap::new();
+        for File { path, settings } in self.files {
+            top.extend(definitions(&path, "mounts", settings.mounts, home, &var)?);
+            for (key, section) in settings.under {
+                let table = format!("under.{key:?}.mounts");
+                let mounts = definitions(&path, &table, section.mounts, home, &var)?;
+                let dir = expand(&key, home, &var)
                     .and_then(|dir| {
                         if !dir.is_absolute() {
                             bail!("the path is not absolute");
                         }
                         real_dir(&dir)
                     })
-                    .with_context(|| format!("{}: under.{key:?}", file.path.display()))?;
+                    .with_context(|| format!("{}: under.{key:?}", path.display()))?;
                 if let Some(dir) = dir.filter(|dir| project.starts_with(dir)) {
-                    under.entry(dir).or_default().extend(requests);
+                    under.entry(dir).or_default().extend(mounts);
                 }
             }
         }
         // Every directory in `under` contains `project`, so `Path` order,
         // which compares component by component, is shortest first.
-        Ok(std::iter::once(top).chain(under.into_values()).collect())
+        top.extend(under.into_values().flatten());
+        Ok(top)
     }
 }
 
-/// The requests of one `mounts` table, with `prefix` before `mounts` in
-/// their names.
-fn requests(
+fn definitions<E>(
     file: &Path,
-    prefix: &str,
-    mounts: &BTreeMap<String, BindKind>,
+    table: &str,
+    entries: BTreeMap<String, OrFalse<E>>,
     home: &Path,
     var: impl Fn(&str) -> Option<OsString>,
-) -> Result<Vec<MountRequest>> {
-    mounts
-        .iter()
-        .map(|(key, &kind)| {
-            let name = format!("{prefix}mounts.{key:?}");
-            let path =
-                expand(key, home, &var).with_context(|| format!("{}: {name}", file.display()))?;
-            Ok(MountRequest {
-                kind,
-                path,
-                name: format!("{name} in {}", file.display()),
-            })
+) -> Result<Definitions<PathBuf, E>> {
+    entries
+        .into_iter()
+        .map(|(key, entry)| {
+            let name = format!("{table}.{key:?} in {}", file.display());
+            let path = expand(&key, home, &var).with_context(|| name.clone())?;
+            Ok((path, Definition { entry, name }))
         })
         .collect()
 }
@@ -200,46 +195,30 @@ mod tests {
         fs::write(path, text).unwrap();
     }
 
-    type Layer = Vec<(PathBuf, BindKind, String)>;
+    type Mounts = Vec<(PathBuf, OrFalse<BindKind>, String)>;
 
-    /// The requests in each layer, sorted, since a layer has no order.
-    fn layers_in(dir: &Path, project: &Path) -> Result<Vec<Layer>> {
+    fn mounts_in_project(dir: &Path, project: &Path) -> Result<Mounts> {
         Ok(Config::load(dir)?
-            .mount_layers(Path::new(HOME), project, var)?
+            .mounts(Path::new(HOME), project, var)?
             .into_iter()
-            .map(|layer| {
-                let mut layer: Layer = layer
-                    .into_iter()
-                    .map(|request| (request.path, request.kind, request.name))
-                    .collect();
-                layer.sort();
-                layer
-            })
+            .map(|(path, Definition { entry, name })| (path, entry, name))
             .collect())
     }
 
-    fn mounts_in(dir: &Path) -> Result<Layer> {
-        let [top] = layers_in(dir, Path::new("/home/u/project"))?
-            .try_into()
-            .unwrap();
-        Ok(top)
+    fn mounts_in(dir: &Path) -> Result<Mounts> {
+        mounts_in_project(dir, Path::new("/home/u/project"))
     }
 
-    /// The paths in each layer that applies in `project`, with `root` in the
-    /// config and in `project` written as `@`.
-    fn layer_paths(root: &Path, config: &str, project: &str) -> Vec<Vec<String>> {
+    /// The paths of the mounts that apply in `project`. `@` stands for `root` in
+    /// `config`, `project` and the result.
+    fn mount_paths(root: &Path, config: &str, project: &str) -> Vec<String> {
         let root = root.to_str().unwrap();
         let dir = tempfile::tempdir().unwrap();
         write(dir.path(), "config.toml", &config.replace('@', root));
-        layers_in(dir.path(), Path::new(&project.replace('@', root)))
+        mounts_in_project(dir.path(), Path::new(&project.replace('@', root)))
             .unwrap()
             .into_iter()
-            .map(|layer| {
-                layer
-                    .into_iter()
-                    .map(|(path, _, _)| path.to_str().unwrap().replace(root, "@"))
-                    .collect()
-            })
+            .map(|(path, _, _)| path.to_str().unwrap().replace(root, "@"))
             .collect()
     }
 
@@ -309,41 +288,36 @@ mod tests {
             [
                 (
                     "/dev/dri".into(),
-                    BindKind::Device,
+                    OrFalse::Entry(BindKind::Device),
                     format!("mounts.\"/dev/dri\" in {}", file.display())
                 ),
                 (
-                    "/home/u/ro".into(),
-                    BindKind::ReadOnly,
-                    format!("mounts.\"~/ro\" in {}", file.display())
+                    "rw".into(),
+                    OrFalse::Entry(BindKind::ReadWrite),
+                    format!("mounts.\"rw\" in {}", file.display())
                 ),
                 (
-                    "rw".into(),
-                    BindKind::ReadWrite,
-                    format!("mounts.\"rw\" in {}", file.display())
+                    "/home/u/ro".into(),
+                    OrFalse::Entry(BindKind::ReadOnly),
+                    format!("mounts.\"~/ro\" in {}", file.display())
                 ),
             ]
         );
     }
 
     #[test]
-    fn mounts_from_every_toml_file_in_config_d() {
+    fn config_toml_comes_before_the_toml_files_in_config_d() {
         let dir = tempfile::tempdir().unwrap();
-        write(dir.path(), "config.d/a.toml", "mounts.\"/a\" = \"ro\"");
-        write(dir.path(), "config.d/b.toml", "mounts.\"/b\" = \"rw\"");
-        write(dir.path(), "config.d/c.txt", "mounts.\"/c\" = \"rw\"");
+        write(dir.path(), "config.d/a.toml", "mounts.\"/2\" = \"ro\"");
+        write(dir.path(), "config.d/b.toml", "mounts.\"/1\" = \"ro\"");
+        write(dir.path(), "config.d/c.txt", "mounts.\"/0\" = \"ro\"");
+        write(dir.path(), "config.toml", "mounts.\"/3\" = \"ro\"");
         let paths: Vec<_> = mounts_in(dir.path())
             .unwrap()
             .into_iter()
-            .map(|(path, kind, _)| (path, kind))
+            .map(|(path, _, _)| path)
             .collect();
-        assert_eq!(
-            paths,
-            [
-                ("/a".into(), BindKind::ReadOnly),
-                ("/b".into(), BindKind::ReadWrite)
-            ]
-        );
+        assert_eq!(paths, ["/3", "/2", "/1"].map(PathBuf::from));
     }
 
     #[test]
@@ -367,18 +341,18 @@ mod tests {
             under."@/x/proj".mounts."/proj" = "ro"
             under."@/missing".mounts."/missing" = "ro"
         "#;
-        for (project, layers) in [
-            ("@/x/proj", &[&["/top"][..], &["/proj"]][..]),
-            ("@/x/proj/sub", &[&["/top"], &["/proj"]]),
-            ("@/x/proj-b", &[&["/top"]]),
-            ("@/x", &[&["/top"]]),
+        for (project, paths) in [
+            ("@/x/proj", &["/top", "/proj"][..]),
+            ("@/x/proj/sub", &["/top", "/proj"]),
+            ("@/x/proj-b", &["/top"]),
+            ("@/x", &["/top"]),
         ] {
-            assert_eq!(layer_paths(&root, config, project), layers, "{project}");
+            assert_eq!(mount_paths(&root, config, project), paths, "{project}");
         }
     }
 
     #[test]
-    fn under_sections_are_layered_from_the_shortest_directory() {
+    fn under_sections_are_ordered_from_the_shortest_directory() {
         let (_tmp, root) = tree(&["a/b/c"]);
         let config = r#"
             mounts."/top" = "ro"
@@ -387,9 +361,24 @@ mod tests {
             under."@/a/b/c/..".mounts."/b2" = "ro"
         "#;
         assert_eq!(
-            layer_paths(&root, config, "@/a/b/c"),
-            [&["/top"][..], &["/a"], &["/b", "/b2"]]
+            mount_paths(&root, config, "@/a/b/c"),
+            ["/top", "/a", "/b", "/b2"]
         );
+    }
+
+    #[test]
+    fn under_section_comes_after_the_top_level_of_every_file() {
+        let (_tmp, root) = tree(&["proj"]);
+        let dir = tempfile::tempdir().unwrap();
+        let config = format!("under.{root:?}.mounts.\"/proj\" = \"ro\"");
+        write(dir.path(), "config.toml", &config);
+        write(dir.path(), "config.d/a.toml", "mounts.\"/top\" = \"ro\"");
+        let paths: Vec<_> = mounts_in_project(dir.path(), &root)
+            .unwrap()
+            .into_iter()
+            .map(|(path, _, _)| path)
+            .collect();
+        assert_eq!(paths, ["/top", "/proj"].map(PathBuf::from));
     }
 
     #[test]
@@ -397,10 +386,7 @@ mod tests {
         let (_tmp, root) = tree(&["real/proj"]);
         std::os::unix::fs::symlink(root.join("real"), root.join("link")).unwrap();
         let config = r#"under."@/link".mounts."/link" = "ro""#;
-        assert_eq!(
-            layer_paths(&root, config, "@/real/proj"),
-            [&[][..], &["/link"]]
-        );
+        assert_eq!(mount_paths(&root, config, "@/real/proj"), ["/link"]);
     }
 
     #[test]
@@ -410,25 +396,25 @@ mod tests {
         for (text, expected) in [
             (
                 r#"mounts."$UNSET/x" = "ro""#,
-                r#"mounts."$UNSET/x": variable UNSET is not set"#,
+                r#"mounts."$UNSET/x" in @: variable UNSET is not set"#,
             ),
             (
                 r#"under."$UNSET".mounts."/x" = "ro""#,
-                r#"under."$UNSET": variable UNSET is not set"#,
+                r#"@: under."$UNSET": variable UNSET is not set"#,
             ),
             (
                 r#"under."..".mounts."/x" = "ro""#,
-                r#"under."..": the path is not absolute"#,
+                r#"@: under."..": the path is not absolute"#,
             ),
             (
                 r#"under."/home/u/other".mounts."$UNSET" = "ro""#,
-                r#"under."/home/u/other".mounts."$UNSET": variable UNSET is not set"#,
+                r#"under."/home/u/other".mounts."$UNSET" in @: variable UNSET is not set"#,
             ),
         ] {
             write(dir.path(), "config.toml", text);
             assert_eq!(
                 error(dir.path()),
-                format!("{}: {expected}", file.display()),
+                expected.replace('@', file.to_str().unwrap()),
                 "{text}"
             );
         }

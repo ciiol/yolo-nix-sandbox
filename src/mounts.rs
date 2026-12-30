@@ -1,10 +1,11 @@
-use std::collections::HashMap;
 use std::ffi::OsString;
 use std::fmt;
 use std::path::{Component, Path, PathBuf};
 
 use anyhow::{Result, bail};
 use serde::Deserialize;
+
+use crate::definitions::{self, Definition, Definitions};
 
 /// Ordered from most to least restricted.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Deserialize)]
@@ -24,21 +25,6 @@ impl BindKind {
             BindKind::ReadWrite => "--bind",
             BindKind::Device => "--dev-bind",
         }
-    }
-}
-
-/// A host path to bind at the same path in the sandbox.
-#[derive(Debug)]
-pub struct MountRequest {
-    pub kind: BindKind,
-    pub path: PathBuf,
-    /// How error messages refer to the request.
-    pub name: String,
-}
-
-impl MountRequest {
-    fn into_mount(self, cwd: &Path) -> Mount {
-        Mount::bind_in_place(self.kind, normalize(&cwd.join(self.path))).named(self.name)
     }
 }
 
@@ -109,25 +95,19 @@ impl fmt::Display for Mount {
     }
 }
 
-/// Turns layers of requests, from lowest to highest, into mounts at
-/// absolute paths. A path that a higher layer requests drops the lower
-/// layers' mounts at that path.
+/// Resolves the definitions after making their paths absolute.
 ///
 /// Symlinks are not resolved, so each path appears in the sandbox under the
 /// name the user gave it.
-pub fn resolve(cwd: &Path, layers: Vec<Vec<MountRequest>>) -> Vec<Mount> {
-    let mut claimed_by: HashMap<PathBuf, usize> = HashMap::new();
-    layers
+pub fn resolve(cwd: &Path, definitions: Definitions<PathBuf, BindKind>) -> Vec<Mount> {
+    let definitions = definitions
         .into_iter()
-        .enumerate()
-        .rev()
-        .flat_map(|(index, layer)| {
-            layer
-                .into_iter()
-                .map(move |request| (index, request.into_mount(cwd)))
+        .map(|(path, definition)| (normalize(&cwd.join(path)), definition));
+    definitions::resolve(definitions)
+        .into_iter()
+        .map(|(path, Definition { entry: kind, name })| {
+            Mount::bind_in_place(kind, path).named(name)
         })
-        .filter(|(index, mount)| *claimed_by.entry(mount.dst.clone()).or_insert(*index) == *index)
-        .map(|(_, mount)| mount)
         .collect()
 }
 
@@ -181,25 +161,23 @@ fn normalize(path: &Path) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::definitions::OrFalse;
     use std::ffi::OsStr;
     use std::os::unix::ffi::OsStrExt;
 
     const CWD: &str = "/home/u/project";
 
-    fn resolve_one(request: MountRequest) -> Mount {
-        let [mount] = resolve(Path::new(CWD), vec![vec![request]])
-            .try_into()
-            .unwrap();
-        mount
+    fn definition(kind: BindKind, name: &str) -> Definition<OrFalse<BindKind>> {
+        Definition {
+            entry: OrFalse::Entry(kind),
+            name: name.into(),
+        }
     }
 
     fn resolved_path(path: impl Into<PathBuf>) -> PathBuf {
-        resolve_one(MountRequest {
-            kind: BindKind::ReadOnly,
-            path: path.into(),
-            name: String::new(),
-        })
-        .dst
+        let definitions = vec![(path.into(), definition(BindKind::ReadOnly, ""))];
+        let [mount] = resolve(Path::new(CWD), definitions).try_into().unwrap();
+        mount.dst
     }
 
     fn arrange_all(mounts: &[Mount]) -> Result<Vec<Mount>> {
@@ -243,11 +221,6 @@ mod tests {
             Mount::bind_in_place(BindKind::ReadWrite, "/srv").into_bwrap_args(),
             ["--bind", "/srv", "/srv"]
         );
-    }
-
-    #[test]
-    fn empty_request_gives_empty_list() {
-        assert_eq!(resolve(Path::new(CWD), vec![]), vec![]);
     }
 
     #[test]
@@ -355,66 +328,18 @@ mod tests {
     }
 
     #[test]
-    fn mount_keeps_the_request_name() {
-        let mount = resolve_one(MountRequest {
-            kind: BindKind::ReadWrite,
-            path: "x".into(),
-            name: "--rw x".into(),
-        });
-        assert_eq!(mount.to_string(), "--rw x");
-    }
-
-    fn request(kind: BindKind, path: &str) -> MountRequest {
-        MountRequest {
-            kind,
-            path: path.into(),
-            name: format!("{kind:?} {path}"),
-        }
-    }
-
-    /// The resolved mounts, sorted, since `arrange` orders them.
-    fn resolved(layers: Vec<Vec<MountRequest>>) -> Vec<(PathBuf, BindKind, String)> {
-        let mut resolved: Vec<_> = resolve(Path::new(CWD), layers)
-            .into_iter()
-            .map(|mount| {
-                let name = mount.to_string();
-                match mount.op {
-                    MountOp::Bind { kind, .. } => (mount.dst, kind, name),
-                    op => panic!("unexpected {op:?}"),
-                }
-            })
-            .collect();
-        resolved.sort();
-        resolved
-    }
-
-    #[test]
-    fn higher_layer_overrides_lower_one() {
-        use BindKind::{ReadOnly, ReadWrite};
-        for (low, high) in [(ReadOnly, ReadWrite), (ReadWrite, ReadOnly)] {
-            assert_eq!(
-                resolved(vec![
-                    vec![request(low, "/x"), request(low, "/y")],
-                    vec![request(high, "/x")],
-                ]),
-                [
-                    ("/x".into(), high, format!("{high:?} /x")),
-                    ("/y".into(), low, format!("{low:?} /y")),
-                ],
-                "{low:?} below {high:?}"
-            );
-        }
-    }
-
-    #[test]
     fn spellings_of_one_path_are_one_path() {
         use BindKind::{ReadOnly, ReadWrite};
+        let mounts = resolve(
+            Path::new(CWD),
+            vec![
+                ("/home/u/project/x".into(), definition(ReadWrite, "low")),
+                ("./x/".into(), definition(ReadOnly, "high")),
+            ],
+        );
         assert_eq!(
-            resolved(vec![
-                vec![request(ReadWrite, "/home/u/project/x")],
-                vec![request(ReadOnly, "./x/")],
-            ]),
-            [("/home/u/project/x".into(), ReadOnly, "ReadOnly ./x/".into())]
+            mounts,
+            [Mount::bind_in_place(ReadOnly, "/home/u/project/x").named("high")]
         );
     }
 }

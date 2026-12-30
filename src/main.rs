@@ -1,6 +1,7 @@
 mod bwrap;
 mod cli;
 mod config;
+mod definitions;
 mod etc;
 mod mounts;
 mod sandbox;

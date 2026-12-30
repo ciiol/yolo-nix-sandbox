@@ -11,8 +11,9 @@ use nix::unistd::{Group, User, getgid, getuid};
 
 use crate::bwrap;
 use crate::config::Config;
+use crate::definitions::Definitions;
 use crate::etc;
-use crate::mounts::{self, BindKind, Mount, MountOp, MountRequest};
+use crate::mounts::{self, BindKind, Mount, MountOp};
 use crate::uid;
 
 fn parse_required_env_path(name: &str, value: Option<OsString>) -> Result<PathBuf> {
@@ -371,7 +372,10 @@ fn current_account() -> Result<etc::Account> {
     })
 }
 
-pub fn run(cli_mounts: Vec<MountRequest>, command: Vec<OsString>) -> Result<ExitStatus> {
+pub fn run(
+    cli_mounts: Definitions<PathBuf, BindKind>,
+    command: Vec<OsString>,
+) -> Result<ExitStatus> {
     let profile = sandbox_env_path("SANDBOX_PROFILE")?;
     let etc_source = sandbox_env_path("SANDBOX_ETC")?;
     let entrypoint = sandbox_env_path("SANDBOX_ENTRYPOINT")?;
@@ -388,9 +392,9 @@ pub fn run(cli_mounts: Vec<MountRequest>, command: Vec<OsString>) -> Result<Exit
     let config = Config::load(
         &xdg_base_dir(env::var_os("XDG_CONFIG_HOME"), &account.home, ".config").join("yolo"),
     )?;
-    let mut mount_layers = config.mount_layers(&account.home, &pwd, |name| env::var_os(name))?;
-    mount_layers.push(cli_mounts);
-    let extra_mounts = mounts::resolve(&pwd, mount_layers);
+    let mut mounts = config.mounts(&account.home, &pwd, |name| env::var_os(name))?;
+    mounts.extend(cli_mounts);
+    let extra_mounts = mounts::resolve(&pwd, mounts);
 
     let tmpdir = SandboxTempDir::new()?;
 

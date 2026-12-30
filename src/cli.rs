@@ -3,7 +3,8 @@ use std::path::PathBuf;
 
 use clap::{Parser, Subcommand};
 
-use crate::mounts::{BindKind, MountRequest};
+use crate::definitions::{Definition, Definitions, OrFalse};
+use crate::mounts::BindKind;
 
 #[derive(Debug, Parser)]
 #[command(
@@ -29,21 +30,25 @@ pub struct Cli {
 }
 
 impl Cli {
-    pub fn mounts(&self) -> Vec<MountRequest> {
-        let requests = |kind, flag: &str, paths: &[PathBuf]| -> Vec<_> {
+    /// Of several flags for one path, the most restricted has the highest
+    /// priority.
+    pub fn mounts(&self) -> Definitions<PathBuf, BindKind> {
+        let definitions = |kind: BindKind, flag: &str, paths: &[PathBuf]| -> Vec<_> {
             paths
                 .iter()
-                .map(|path| MountRequest {
-                    kind,
-                    path: path.clone(),
-                    name: format!("{flag} {}", path.display()),
+                .map(|path| {
+                    let definition = Definition {
+                        entry: OrFalse::Entry(kind),
+                        name: format!("{flag} {}", path.display()),
+                    };
+                    (path.clone(), definition)
                 })
                 .collect()
         };
         [
-            requests(BindKind::ReadOnly, "--ro", &self.ro),
-            requests(BindKind::ReadWrite, "--rw", &self.rw),
-            requests(BindKind::Device, "--dev", &self.dev),
+            definitions(BindKind::Device, "--dev", &self.dev),
+            definitions(BindKind::ReadWrite, "--rw", &self.rw),
+            definitions(BindKind::ReadOnly, "--ro", &self.ro),
         ]
         .into_iter()
         .flatten()
@@ -123,22 +128,24 @@ mod tests {
         Cli::try_parse_from(args)
     }
 
-    fn parse_mounts(args: &[&str]) -> Result<(Cli, Vec<(BindKind, PathBuf)>), clap::Error> {
+    type Mounts = Vec<(OrFalse<BindKind>, PathBuf)>;
+
+    fn parse_mounts(args: &[&str]) -> Result<(Cli, Mounts), clap::Error> {
         let cli = parse(args)?;
         let mounts = cli
             .mounts()
             .into_iter()
-            .map(|request| (request.kind, request.path))
+            .map(|(path, definition)| (definition.entry, path))
             .collect();
         Ok((cli, mounts))
     }
 
-    fn mounts(args: &[&str]) -> Vec<(BindKind, PathBuf)> {
+    fn mounts(args: &[&str]) -> Mounts {
         parse_mounts(args).unwrap().1
     }
 
-    fn mount(kind: BindKind, path: &str) -> (BindKind, PathBuf) {
-        (kind, PathBuf::from(path))
+    fn mount(kind: BindKind, path: &str) -> (OrFalse<BindKind>, PathBuf) {
+        (OrFalse::Entry(kind), PathBuf::from(path))
     }
 
     #[test]
@@ -169,18 +176,18 @@ mod tests {
     }
 
     #[test]
-    fn mounts_list_every_value_with_its_flag_type() {
+    fn mounts_list_every_value_from_the_least_restricted_flag_to_the_most() {
         let list = mounts(&[
             "yolo", "--rw", "a", "--ro", "b", "--dev", "c", "--ro", "d", "--rw", "e", "run", "ls",
         ]);
         assert_eq!(
             list,
             vec![
-                mount(BindKind::ReadOnly, "b"),
-                mount(BindKind::ReadOnly, "d"),
+                mount(BindKind::Device, "c"),
                 mount(BindKind::ReadWrite, "a"),
                 mount(BindKind::ReadWrite, "e"),
-                mount(BindKind::Device, "c"),
+                mount(BindKind::ReadOnly, "b"),
+                mount(BindKind::ReadOnly, "d"),
             ]
         );
     }
@@ -194,9 +201,9 @@ mod tests {
         let names: Vec<_> = cli
             .mounts()
             .into_iter()
-            .map(|request| request.name)
+            .map(|(_, definition)| definition.name)
             .collect();
-        assert_eq!(names, ["--ro ../a", "--rw b", "--dev /c"]);
+        assert_eq!(names, ["--dev /c", "--rw b", "--ro ../a"]);
     }
 
     #[test]
@@ -243,8 +250,8 @@ mod tests {
         assert_eq!(
             list,
             vec![
-                mount(BindKind::ReadOnly, "/run/opengl-driver"),
                 mount(BindKind::Device, "/dev/dri"),
+                mount(BindKind::ReadOnly, "/run/opengl-driver"),
             ]
         );
         assert_eq!(cli.command.resolve(), vec!["vulkaninfo"]);
