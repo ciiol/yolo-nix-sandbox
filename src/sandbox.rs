@@ -226,73 +226,38 @@ impl SandboxContext {
 }
 
 /// Data dir subdirectories bound read-write at these paths under the sandbox home.
-const WRITABLE_STATE_DIRS: [(&str, &str); 9] = [
+const STATE_DIRS: [(&str, &str); 11] = [
     ("claude", ".claude"),
     ("codex", ".codex"),
     ("pi", ".pi"),
     ("ralphex", ".config/ralphex"),
     ("gh", ".config/gh"),
+    ("git", ".config/git"),
     ("revdiff", ".config/revdiff"),
     ("revmux", ".config/revmux"),
     ("sops-age", ".config/sops/age"),
+    ("ssh", ".ssh"),
     ("containers", ".local/share/containers"),
 ];
 
 /// Creates the persistent state that `persistent_state_mounts` binds from,
 /// keeping whatever already exists.
 fn prepare_data_dir(data_dir: &Path) -> Result<()> {
-    let subdirs = WRITABLE_STATE_DIRS
-        .iter()
-        .map(|(subdir, _)| *subdir)
-        .chain(["git", "ssh"]);
-    for subdir in subdirs {
+    for (subdir, _) in STATE_DIRS {
         fs::create_dir_all(data_dir.join(subdir))
             .with_context(|| format!("failed to create data dir: {subdir}"))?;
     }
-
-    for file in ["ssh/known_hosts", "ssh/allowed_signers"] {
-        let path = data_dir.join(file);
-        if !path.exists() {
-            fs::write(&path, "").with_context(|| format!("failed to touch {file}"))?;
-        }
-    }
-
     Ok(())
 }
 
-fn persistent_state_mounts(home: &Path, data_dir: &Path) -> Vec<Mount> {
-    let ssh = data_dir.join("ssh");
-    let mut mounts: Vec<Mount> = WRITABLE_STATE_DIRS
-        .iter()
-        .map(|(subdir, target)| {
-            Mount::bind(
-                BindKind::ReadWrite,
-                data_dir.join(subdir),
-                home.join(target),
-            )
-        })
-        .collect();
-
-    mounts.extend([
-        Mount::bind(
-            BindKind::ReadOnly,
-            data_dir.join("git"),
-            home.join(".config/git"),
-        ),
-        Mount::bind(BindKind::ReadOnly, &ssh, home.join(".ssh")),
+fn persistent_state_mounts(home: &Path, data_dir: &Path) -> impl Iterator<Item = Mount> {
+    STATE_DIRS.iter().map(|(subdir, target)| {
         Mount::bind(
             BindKind::ReadWrite,
-            ssh.join("known_hosts"),
-            home.join(".ssh/known_hosts"),
-        ),
-        Mount::bind(
-            BindKind::ReadWrite,
-            ssh.join("allowed_signers"),
-            home.join(".ssh/allowed_signers"),
-        ),
-    ]);
-
-    mounts
+            data_dir.join(subdir),
+            home.join(target),
+        )
+    })
 }
 
 fn sandbox_mounts(
@@ -652,9 +617,11 @@ mod tests {
             ("pi", ".pi"),
             ("ralphex", ".config/ralphex"),
             ("gh", ".config/gh"),
+            ("git", ".config/git"),
             ("revdiff", ".config/revdiff"),
             ("revmux", ".config/revmux"),
             ("sops-age", ".config/sops/age"),
+            ("ssh", ".ssh"),
             ("containers", ".local/share/containers"),
         ]
         .map(|(subdir, target)| {
@@ -687,44 +654,6 @@ mod tests {
         fs::write(&known_hosts, "host key\n").unwrap();
         prepare_data_dir(data_dir.path()).unwrap();
         assert_eq!(fs::read_to_string(&known_hosts).unwrap(), "host key\n");
-    }
-
-    #[test]
-    fn mounts_readonly_config() {
-        assert_has_mounts(
-            &default_mounts(&test_ctx()),
-            [
-                Mount::bind(
-                    BindKind::ReadOnly,
-                    "/tmp/sandbox/data/git",
-                    "/home/testuser/.config/git",
-                ),
-                Mount::bind(
-                    BindKind::ReadOnly,
-                    "/tmp/sandbox/data/ssh",
-                    "/home/testuser/.ssh",
-                ),
-            ],
-        );
-    }
-
-    #[test]
-    fn mounts_ssh_writable_overlays() {
-        assert_has_mounts(
-            &default_mounts(&test_ctx()),
-            [
-                Mount::bind(
-                    BindKind::ReadWrite,
-                    "/tmp/sandbox/data/ssh/known_hosts",
-                    "/home/testuser/.ssh/known_hosts",
-                ),
-                Mount::bind(
-                    BindKind::ReadWrite,
-                    "/tmp/sandbox/data/ssh/allowed_signers",
-                    "/home/testuser/.ssh/allowed_signers",
-                ),
-            ],
-        );
     }
 
     #[test]
