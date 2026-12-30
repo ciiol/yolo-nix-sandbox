@@ -1,3 +1,9 @@
 {
-  programs.yolo.baseConfig.state."~/.codex" = "codex";
+  programs.yolo.baseConfig = {
+    commands.codex = [
+      "codex"
+      "--yolo"
+    ];
+    state."~/.codex" = "codex";
+  };
 }

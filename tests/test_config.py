@@ -43,3 +43,8 @@ def test_under_section_overrides_top_level_in_its_subtree(
 
     yolo("touch", data / "new")
     assert (data / "new").exists()
+
+
+def test_config_overrides_bundled_command(yolo_cmd, config_file):
+    config_file.write_text('commands.claude = ["echo", "mine"]\n')
+    assert yolo_cmd("claude").stdout == "mine\n"

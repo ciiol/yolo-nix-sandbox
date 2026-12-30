@@ -1,5 +1,6 @@
 mod bwrap;
 mod cli;
+mod commands;
 mod config;
 mod definitions;
 mod etc;
@@ -9,16 +10,27 @@ mod state;
 mod uid;
 
 use std::os::unix::process::ExitStatusExt;
+use std::process::ExitStatus;
 
-use clap::Parser;
+use anyhow::Result;
 use cli::Cli;
+use config::Tables;
+use sandbox::Host;
+
+fn run() -> Result<ExitStatus> {
+    let host = Host::detect()?;
+    let Tables {
+        mut mounts,
+        state,
+        commands,
+    } = host.config_tables()?;
+    let cli = Cli::parse(&commands::resolve(commands)?);
+    mounts.extend(cli.mounts);
+    sandbox::run(host, mounts, state, cli.command)
+}
 
 fn main() {
-    let cli = Cli::parse();
-    let cli_mounts = cli.mounts();
-    let command = cli.command.resolve();
-
-    let status = match sandbox::run(cli_mounts, command) {
+    let status = match run() {
         Ok(s) => s,
         Err(e) => {
             eprintln!("yolo: {e:#}");

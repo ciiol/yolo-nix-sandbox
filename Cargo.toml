@@ -8,7 +8,7 @@ repository = "https://github.com/ciiol/yolo-nix-sandbox"
 
 [dependencies]
 anyhow = "1"
-clap = { version = "4", features = ["derive"] }
+clap = { version = "4", features = ["derive", "string"] }
 command-fds = "0.3"
 nix = { version = "0.32", features = ["user", "fs"] }
 serde = { version = "1", features = ["derive"] }

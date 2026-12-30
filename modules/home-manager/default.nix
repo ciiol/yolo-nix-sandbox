@@ -29,6 +29,7 @@ in
         {
           mounts."~/.cache/sccache" = "rw";
           state."~/.config/tool" = "tool";
+          commands.tool = [ "tool" "--no-sandbox" ];
           under."~/dev/nix".mounts."~/dev" = "ro";
         }
       '';

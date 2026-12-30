@@ -19,6 +19,8 @@ struct Settings {
     #[serde(default)]
     state: BTreeMap<String, OrFalse<PathBuf>>,
     #[serde(default)]
+    commands: BTreeMap<String, OrFalse<Vec<String>>>,
+    #[serde(default)]
     under: BTreeMap<String, Section>,
 }
 
@@ -30,18 +32,22 @@ struct Section {
     mounts: BTreeMap<String, OrFalse<BindKind>>,
     #[serde(default)]
     state: BTreeMap<String, OrFalse<PathBuf>>,
+    #[serde(default)]
+    commands: BTreeMap<String, OrFalse<Vec<String>>>,
 }
 
 #[derive(Debug, Default)]
 pub struct Tables {
     pub mounts: Definitions<PathBuf, BindKind>,
     pub state: Definitions<PathBuf, PathBuf>,
+    pub commands: Definitions<String, Vec<String>>,
 }
 
 impl Tables {
     pub fn extend(&mut self, other: Self) {
         self.mounts.extend(other.mounts);
         self.state.extend(other.state);
+        self.commands.extend(other.commands);
     }
 }
 
@@ -134,11 +140,14 @@ impl Config {
                 tables.mounts.extend(expand_keys(mounts, home, &var)?);
                 let state = definitions(&path, &format!("{prefix}state"), section.state);
                 tables.state.extend(expand_keys(state, home, &var)?);
+                let commands = definitions(&path, &format!("{prefix}commands"), section.commands);
+                tables.commands.extend(commands);
                 Ok(())
             };
             let top_level = Section {
                 mounts: settings.mounts,
                 state: settings.state,
+                commands: settings.commands,
             };
             read("", top_level, &mut top)?;
             for (key, section) in settings.under {

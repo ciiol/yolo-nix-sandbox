@@ -1,3 +1,6 @@
 {
-  programs.yolo.baseConfig.state."~/.pi" = "pi";
+  programs.yolo.baseConfig = {
+    commands.pi = [ "pi" ];
+    state."~/.pi" = "pi";
+  };
 }

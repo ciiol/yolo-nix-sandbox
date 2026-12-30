@@ -98,15 +98,13 @@ To enable Podman, you need to configure subordinate user and group ID ranges for
 
 ## Usage
 
-Yolo provides several subcommands:
-
 ```sh
 yolo run <cmd> [args...]   # Run an arbitrary command in the sandbox
 yolo claude [args...]      # Run Claude Code in the sandbox
-yolo codex [args...]       # Run Codex in the sandbox
-yolo ralphex [args...]     # Run Ralphex in the sandbox
-yolo pi [args...]          # Run pi-coding-agent in the sandbox
 ```
+
+`yolo --help` lists all commands. To add, change or disable one, use
+`$XDG_CONFIG_HOME/yolo/config.toml`, or `programs.yolo.settings` in Home Manager.
 
 The sandbox mounts the current working directory read-write, so your project
 files are accessible. The home directory is isolated, and IPC, PID, and

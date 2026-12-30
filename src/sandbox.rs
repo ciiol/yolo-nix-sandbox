@@ -336,17 +336,43 @@ fn current_account() -> Result<etc::Account> {
     })
 }
 
+/// Where yolo was started, and by whom.
+pub struct Host {
+    account: etc::Account,
+    pwd: PathBuf,
+}
+
+impl Host {
+    pub fn detect() -> Result<Self> {
+        Ok(Self {
+            account: current_account()?,
+            pwd: env::current_dir().context("failed to get current directory")?,
+        })
+    }
+
+    pub fn config_tables(&self) -> Result<Tables> {
+        let home = &self.account.home;
+        let config_dir = xdg_base_dir(env::var_os("XDG_CONFIG_HOME"), home, ".config").join("yolo");
+        let base_config = Config::load_file(sandbox_env_path("SANDBOX_BASE_CONFIG")?)?;
+        let mut tables = Tables::default();
+        for config in [base_config, Config::load(&config_dir)?] {
+            tables.extend(config.tables(home, &self.pwd, |name| env::var_os(name))?);
+        }
+        Ok(tables)
+    }
+}
+
 pub fn run(
-    cli_mounts: Definitions<PathBuf, BindKind>,
+    host: Host,
+    mounts: Definitions<PathBuf, BindKind>,
+    state: Definitions<PathBuf, PathBuf>,
     command: Vec<OsString>,
 ) -> Result<ExitStatus> {
+    let Host { account, pwd } = host;
     let profile = sandbox_env_path("SANDBOX_PROFILE")?;
     let etc_source = sandbox_env_path("SANDBOX_ETC")?;
     let entrypoint = sandbox_env_path("SANDBOX_ENTRYPOINT")?;
-    let base_config = sandbox_env_path("SANDBOX_BASE_CONFIG")?;
 
-    let account = current_account()?;
-    let pwd = env::current_dir().context("failed to get current directory")?;
     if pwd == account.home {
         bail!(
             "cannot run in the home directory {}: the sandbox has its own home; \
@@ -354,15 +380,8 @@ pub fn run(
             pwd.display()
         );
     }
-    let config_dir =
-        xdg_base_dir(env::var_os("XDG_CONFIG_HOME"), &account.home, ".config").join("yolo");
-    let mut tables = Tables::default();
-    for config in [Config::load_file(base_config)?, Config::load(&config_dir)?] {
-        tables.extend(config.tables(&account.home, &pwd, |name| env::var_os(name))?);
-    }
-    tables.mounts.extend(cli_mounts);
-    let mut extra_mounts = mounts::resolve(&pwd, tables.mounts);
-    let states = state::resolve(&pwd, tables.state)?;
+    let mut extra_mounts = mounts::resolve(&pwd, mounts);
+    let states = state::resolve(&pwd, state)?;
 
     let tmpdir = SandboxTempDir::new()?;
 

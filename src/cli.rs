@@ -1,18 +1,14 @@
 use std::ffi::OsString;
 use std::path::PathBuf;
 
-use clap::{Parser, Subcommand};
+use clap::{Arg, ArgAction, ArgMatches, Args, Command, FromArgMatches, value_parser};
 
+use crate::commands::{Commands, RUN};
 use crate::definitions::{Definition, Definitions, OrFalse};
 use crate::mounts::BindKind;
 
-#[derive(Debug, Parser)]
-#[command(
-    name = "yolo",
-    version,
-    about = "Run commands in a sandboxed environment"
-)]
-pub struct Cli {
+#[derive(Debug, Args)]
+pub struct MountFlags {
     /// Mount a host path read-only
     #[arg(long, value_name = "PATH")]
     pub ro: Vec<PathBuf>,
@@ -24,15 +20,12 @@ pub struct Cli {
     /// Mount a host path read-write with device access
     #[arg(long, value_name = "PATH")]
     pub dev: Vec<PathBuf>,
-
-    #[command(subcommand)]
-    pub command: Command,
 }
 
-impl Cli {
+impl MountFlags {
     /// Of several flags for one path, the most restricted has the highest
     /// priority.
-    pub fn mounts(&self) -> Definitions<PathBuf, BindKind> {
+    fn mounts(&self) -> Definitions<PathBuf, BindKind> {
         let definitions = |kind: BindKind, flag: &str, paths: &[PathBuf]| -> Vec<_> {
             paths
                 .iter()
@@ -56,65 +49,58 @@ impl Cli {
     }
 }
 
-#[derive(Debug, Subcommand)]
-pub enum Command {
-    /// Run an arbitrary command in the sandbox
-    Run {
-        #[arg(required = true, trailing_var_arg = true, allow_hyphen_values = true)]
-        args: Vec<OsString>,
-    },
-    /// Run Claude with --dangerously-skip-permissions
-    #[command(disable_help_flag = true)]
-    Claude {
-        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
-        args: Vec<OsString>,
-    },
-    /// Run Codex with --yolo
-    #[command(disable_help_flag = true)]
-    Codex {
-        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
-        args: Vec<OsString>,
-    },
-    /// Run Ralphex
-    #[command(disable_help_flag = true)]
-    Ralphex {
-        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
-        args: Vec<OsString>,
-    },
-    /// Run pi-coding-agent
-    #[command(disable_help_flag = true)]
-    Pi {
-        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
-        args: Vec<OsString>,
-    },
+#[derive(Debug)]
+pub struct Cli {
+    pub mounts: Definitions<PathBuf, BindKind>,
+    pub command: Vec<OsString>,
 }
 
-impl Command {
-    pub fn resolve(self) -> Vec<OsString> {
-        match self {
-            Command::Run { args } => args,
-            Command::Claude { args } => {
-                let mut resolved = vec!["claude".into(), "--dangerously-skip-permissions".into()];
-                resolved.extend(args);
-                resolved
-            }
-            Command::Codex { args } => {
-                let mut resolved = vec!["codex".into(), "--yolo".into()];
-                resolved.extend(args);
-                resolved
-            }
-            Command::Ralphex { args } => {
-                let mut resolved = vec!["ralphex".into()];
-                resolved.extend(args);
-                resolved
-            }
-            Command::Pi { args } => {
-                let mut resolved = vec!["pi".into()];
-                resolved.extend(args);
-                resolved
-            }
-        }
+impl Cli {
+    /// Parses the process's arguments. Exits on an error and after `--help`
+    /// or `--version`.
+    pub fn parse(commands: &Commands) -> Self {
+        Self::from_matches(&command(commands).get_matches(), commands)
+            .unwrap_or_else(|error| error.exit())
     }
+
+    fn from_matches(matches: &ArgMatches, commands: &Commands) -> Result<Self, clap::Error> {
+        let mounts = MountFlags::from_arg_matches(matches)?.mounts();
+        let (name, matches) = matches.subcommand().expect("clap requires a subcommand");
+        let mut command = commands.get(name).cloned().unwrap_or_default();
+        command.extend(matches.get_many(ARGS).into_iter().flatten().cloned());
+        Ok(Self { mounts, command })
+    }
+}
+
+const ARGS: &str = "args";
+
+fn command(commands: &Commands) -> Command {
+    let args = || {
+        Arg::new(ARGS)
+            .action(ArgAction::Append)
+            .value_parser(value_parser!(OsString))
+            .value_name("ARGS")
+            .num_args(1..)
+            .trailing_var_arg(true)
+            .allow_hyphen_values(true)
+    };
+    let command = Command::new("yolo")
+        .version(env!("CARGO_PKG_VERSION"))
+        .about("Run commands in a sandboxed environment")
+        .subcommand_required(true)
+        .arg_required_else_help(true)
+        .subcommand(
+            Command::new(RUN)
+                .about("Run an arbitrary command in the sandbox")
+                .arg(args().required(true)),
+        )
+        .subcommands(commands.iter().map(|(name, argv)| {
+            Command::new(name.clone())
+                .about(format!("Run `{}`", argv.join(" ".as_ref()).display()))
+                .disable_help_flag(true)
+                .arg(args())
+        }));
+    MountFlags::augment_args(command)
 }
 
 #[cfg(test)]
@@ -124,24 +110,28 @@ mod tests {
     use std::ffi::OsStr;
     use std::os::unix::ffi::OsStrExt;
 
-    fn parse(args: &[&str]) -> Result<Cli, clap::Error> {
-        Cli::try_parse_from(args)
+    fn commands() -> Commands {
+        [("tool".into(), vec!["tool-bin".into(), "--flag".into()])].into()
     }
 
-    type Mounts = Vec<(OrFalse<BindKind>, PathBuf)>;
+    fn try_parse<T: Into<OsString> + Clone>(
+        args: impl IntoIterator<Item = T>,
+    ) -> Result<Cli, clap::Error> {
+        let commands = commands();
+        Cli::from_matches(&command(&commands).try_get_matches_from(args)?, &commands)
+    }
 
-    fn parse_mounts(args: &[&str]) -> Result<(Cli, Mounts), clap::Error> {
-        let cli = parse(args)?;
-        let mounts = cli
-            .mounts()
+    fn parse(args: &[&str]) -> Result<Cli, clap::Error> {
+        try_parse(args)
+    }
+
+    fn mounts(args: &[&str]) -> Vec<(OrFalse<BindKind>, PathBuf)> {
+        parse(args)
+            .unwrap()
+            .mounts
             .into_iter()
             .map(|(path, definition)| (definition.entry, path))
-            .collect();
-        Ok((cli, mounts))
-    }
-
-    fn mounts(args: &[&str]) -> Mounts {
-        parse_mounts(args).unwrap().1
+            .collect()
     }
 
     fn mount(kind: BindKind, path: &str) -> (OrFalse<BindKind>, PathBuf) {
@@ -150,29 +140,7 @@ mod tests {
 
     #[test]
     fn no_mount_flags_gives_empty_list() {
-        assert_eq!(mounts(&["yolo", "run", "ls"]), vec![]);
-        assert_eq!(mounts(&["yolo", "claude"]), vec![]);
-    }
-
-    #[test]
-    fn each_mount_flag_parses_before_subcommand() {
-        for (flag, kind) in [
-            ("--ro", BindKind::ReadOnly),
-            ("--rw", BindKind::ReadWrite),
-            ("--dev", BindKind::Device),
-        ] {
-            let (cli, list) = parse_mounts(&["yolo", flag, "x", "run", "ls"]).unwrap();
-            assert_eq!(list, vec![mount(kind, "x")], "flag {flag}");
-            assert_eq!(cli.command.resolve(), vec!["ls"], "flag {flag}");
-
-            let (cli, list) = parse_mounts(&["yolo", flag, "x", "claude"]).unwrap();
-            assert_eq!(list, vec![mount(kind, "x")], "flag {flag}");
-            assert_eq!(
-                cli.command.resolve(),
-                vec!["claude", "--dangerously-skip-permissions"],
-                "flag {flag}"
-            );
-        }
+        assert_eq!(mounts(&["yolo", "run", "ls"]), []);
     }
 
     #[test]
@@ -199,7 +167,7 @@ mod tests {
         ])
         .unwrap();
         let names: Vec<_> = cli
-            .mounts()
+            .mounts
             .into_iter()
             .map(|(_, definition)| definition.name)
             .collect();
@@ -207,85 +175,34 @@ mod tests {
     }
 
     #[test]
-    fn usage_examples_parse() {
-        let (cli, list) = parse_mounts(&["yolo", "--ro", "../nixpkgs", "claude"]).unwrap();
-        assert_eq!(list, vec![mount(BindKind::ReadOnly, "../nixpkgs")]);
-        assert_eq!(
-            cli.command.resolve(),
-            vec!["claude", "--dangerously-skip-permissions"]
-        );
-
-        let (cli, list) = parse_mounts(&["yolo", "--rw", "../main-repo/.git", "claude"]).unwrap();
-        assert_eq!(list, vec![mount(BindKind::ReadWrite, "../main-repo/.git")]);
-        assert_eq!(
-            cli.command.resolve(),
-            vec!["claude", "--dangerously-skip-permissions"]
-        );
-
-        let (cli, list) = parse_mounts(&[
-            "yolo",
-            "--rw",
-            "/run/user/1000/pipewire-0",
-            "run",
-            "pw-play",
-            "x.wav",
-        ])
-        .unwrap();
-        assert_eq!(
-            list,
-            vec![mount(BindKind::ReadWrite, "/run/user/1000/pipewire-0")]
-        );
-        assert_eq!(cli.command.resolve(), vec!["pw-play", "x.wav"]);
-
-        let (cli, list) = parse_mounts(&[
-            "yolo",
-            "--dev",
-            "/dev/dri",
-            "--ro",
-            "/run/opengl-driver",
-            "run",
-            "vulkaninfo",
-        ])
-        .unwrap();
-        assert_eq!(
-            list,
-            vec![
-                mount(BindKind::Device, "/dev/dri"),
-                mount(BindKind::ReadOnly, "/run/opengl-driver"),
-            ]
-        );
-        assert_eq!(cli.command.resolve(), vec!["vulkaninfo"]);
-    }
-
-    #[test]
-    fn mount_flags_after_subcommand_stay_in_command() {
-        let (cli, list) = parse_mounts(&["yolo", "claude", "--ro", "x"]).unwrap();
-        assert_eq!(list, vec![]);
-        assert_eq!(
-            cli.command.resolve(),
-            vec!["claude", "--dangerously-skip-permissions", "--ro", "x"]
-        );
-
-        let (cli, list) = parse_mounts(&["yolo", "run", "ls", "--rw", "x"]).unwrap();
-        assert_eq!(list, vec![]);
-        assert_eq!(cli.command.resolve(), vec!["ls", "--rw", "x"]);
+    fn mount_flags_apply_only_before_the_subcommand() {
+        for (args, command) in [
+            (
+                ["yolo", "--ro", "x", "tool", "--rw", "y"],
+                &["tool-bin", "--flag", "--rw", "y"][..],
+            ),
+            (["yolo", "--ro", "x", "run", "ls", "--rw"], &["ls", "--rw"]),
+        ] {
+            assert_eq!(mounts(&args), [mount(BindKind::ReadOnly, "x")]);
+            assert_eq!(parse(&args).unwrap().command, command);
+        }
     }
 
     #[test]
     fn mount_flag_without_value_errors() {
-        let err = parse_mounts(&["yolo", "--ro"]).unwrap_err();
+        let err = parse(&["yolo", "--ro"]).unwrap_err();
         assert_eq!(err.kind(), ErrorKind::InvalidValue);
     }
 
     #[test]
     fn mount_flag_with_empty_path_errors() {
-        let err = parse_mounts(&["yolo", "--rw", "", "run", "ls"]).unwrap_err();
+        let err = parse(&["yolo", "--rw", "", "run", "ls"]).unwrap_err();
         assert_eq!(err.kind(), ErrorKind::InvalidValue);
     }
 
     #[test]
     fn mount_flags_without_subcommand_error() {
-        let err = parse_mounts(&["yolo", "--ro", "x"]).unwrap_err();
+        let err = parse(&["yolo", "--ro", "x"]).unwrap_err();
         assert_eq!(err.kind(), ErrorKind::MissingSubcommand);
     }
 
@@ -298,99 +215,28 @@ mod tests {
     #[test]
     fn run_with_command() {
         let cli = parse(&["yolo", "run", "bash", "-c", "echo hi"]).unwrap();
-        let resolved = cli.command.resolve();
-        assert_eq!(resolved, vec!["bash", "-c", "echo hi"]);
+        assert_eq!(cli.command, ["bash", "-c", "echo hi"]);
     }
 
     #[test]
     fn run_keeps_non_utf8_args() {
         let arg = OsStr::from_bytes(b"caf\xe9");
-        let cli =
-            Cli::try_parse_from([OsStr::new("yolo"), OsStr::new("run"), OsStr::new("ls"), arg])
-                .unwrap();
-        assert_eq!(cli.command.resolve(), [OsStr::new("ls"), arg]);
+        let cli = try_parse([OsStr::new("yolo"), OsStr::new("run"), OsStr::new("ls"), arg]);
+        assert_eq!(cli.unwrap().command, [OsStr::new("ls"), arg]);
     }
 
     #[test]
-    fn claude_no_args() {
-        let cli = parse(&["yolo", "claude"]).unwrap();
-        let resolved = cli.command.resolve();
-        assert_eq!(resolved, vec!["claude", "--dangerously-skip-permissions"]);
+    fn configured_command_puts_its_arguments_first() {
+        let cli = parse(&["yolo", "tool"]).unwrap();
+        assert_eq!(cli.command, ["tool-bin", "--flag"]);
+        let cli = parse(&["yolo", "tool", "--model", "x"]).unwrap();
+        assert_eq!(cli.command, ["tool-bin", "--flag", "--model", "x"]);
     }
 
     #[test]
-    fn claude_with_args() {
-        let cli = parse(&["yolo", "claude", "--model", "opus"]).unwrap();
-        let resolved = cli.command.resolve();
-        assert_eq!(
-            resolved,
-            vec![
-                "claude",
-                "--dangerously-skip-permissions",
-                "--model",
-                "opus"
-            ]
-        );
-    }
-
-    #[test]
-    fn codex_no_args() {
-        let cli = parse(&["yolo", "codex"]).unwrap();
-        let resolved = cli.command.resolve();
-        assert_eq!(resolved, vec!["codex", "--yolo"]);
-    }
-
-    #[test]
-    fn codex_with_args() {
-        let cli = parse(&["yolo", "codex", "prompt"]).unwrap();
-        let resolved = cli.command.resolve();
-        assert_eq!(resolved, vec!["codex", "--yolo", "prompt"]);
-    }
-
-    #[test]
-    fn ralphex_no_args() {
-        let cli = parse(&["yolo", "ralphex"]).unwrap();
-        let resolved = cli.command.resolve();
-        assert_eq!(resolved, vec!["ralphex"]);
-    }
-
-    #[test]
-    fn ralphex_with_args() {
-        let cli = parse(&["yolo", "ralphex", "--plan", "foo"]).unwrap();
-        let resolved = cli.command.resolve();
-        assert_eq!(resolved, vec!["ralphex", "--plan", "foo"]);
-    }
-
-    #[test]
-    fn pi_no_args() {
-        let cli = parse(&["yolo", "pi"]).unwrap();
-        let resolved = cli.command.resolve();
-        assert_eq!(resolved, vec!["pi"]);
-    }
-
-    #[test]
-    fn pi_with_args() {
-        let cli = parse(&["yolo", "pi", "--model", "foo"]).unwrap();
-        let resolved = cli.command.resolve();
-        assert_eq!(resolved, vec!["pi", "--model", "foo"]);
-    }
-
-    #[test]
-    fn passthrough_subcommands_forward_help_flag() {
-        // `--help` must reach the wrapped tool, not be intercepted by clap's
-        // generated help for the subcommand.
-        for (sub, expected) in [
-            (
-                "claude",
-                vec!["claude", "--dangerously-skip-permissions", "--help"],
-            ),
-            ("codex", vec!["codex", "--yolo", "--help"]),
-            ("ralphex", vec!["ralphex", "--help"]),
-            ("pi", vec!["pi", "--help"]),
-        ] {
-            let cli = parse(&["yolo", sub, "--help"]).unwrap();
-            assert_eq!(cli.command.resolve(), expected, "subcommand {sub}");
-        }
+    fn configured_command_receives_the_help_flag() {
+        let cli = parse(&["yolo", "tool", "--help"]).unwrap();
+        assert_eq!(cli.command, ["tool-bin", "--flag", "--help"]);
     }
 
     #[test]
@@ -409,8 +255,10 @@ mod tests {
     }
 
     #[test]
-    fn help_flag() {
+    fn help_lists_configured_commands() {
         let err = parse(&["yolo", "--help"]).unwrap_err();
         assert_eq!(err.kind(), ErrorKind::DisplayHelp);
+        let help = err.to_string();
+        assert!(help.contains("Run `tool-bin --flag`"), "{help}");
     }
 }

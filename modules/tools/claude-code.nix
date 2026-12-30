@@ -1,3 +1,9 @@
 {
-  programs.yolo.baseConfig.state."~/.claude" = "claude";
+  programs.yolo.baseConfig = {
+    commands.claude = [
+      "claude"
+      "--dangerously-skip-permissions"
+    ];
+    state."~/.claude" = "claude";
+  };
 }
