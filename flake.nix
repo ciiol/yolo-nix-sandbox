@@ -73,12 +73,15 @@
               modules ? [ ],
             }:
             let
-              inherit (import ./sandbox { inherit nixpkgs system modules; }) env;
+              inherit (import ./sandbox { inherit nixpkgs system modules; }) config env;
             in
             pkgs.runCommand "yolo-${yolo-unwrapped.version}"
               {
                 nativeBuildInputs = [ pkgs.makeWrapper ];
-                passthru.sandboxEnv = env;
+                passthru = {
+                  sandboxConfig = config;
+                  sandboxEnv = env;
+                };
                 meta = {
                   inherit (yolo-unwrapped.meta) description;
                   homepage = "https://github.com/ciiol/yolo-nix-sandbox";
@@ -154,6 +157,8 @@
         }
       );
 
+      tests = forAllSystems (system: import ./tests/nix { inherit self nixpkgs system; });
+
       devShells = forAllSystems (
         system:
         let
@@ -167,6 +172,7 @@
             packages = [
               pkgs.direnv
               pkgs.just
+              pkgs.nix-unit
               pythonWithPackages
             ];
             env = self.packages.${system}.default.sandboxEnv;

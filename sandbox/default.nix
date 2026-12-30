@@ -35,6 +35,7 @@ let
   };
 in
 {
+  inherit (nixos) config;
   env = {
     SANDBOX_PROFILE = "${nixos.config.system.path}";
     SANDBOX_ETC = "${nixos.config.system.build.etc}";
