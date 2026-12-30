@@ -5,6 +5,7 @@ mod definitions;
 mod etc;
 mod mounts;
 mod sandbox;
+mod state;
 mod uid;
 
 use std::os::unix::process::ExitStatusExt;

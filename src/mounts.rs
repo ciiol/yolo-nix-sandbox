@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::fmt;
 use std::path::{Component, Path, PathBuf};
@@ -43,7 +44,7 @@ pub enum MountOp {
 pub struct Mount {
     pub dst: PathBuf,
     pub op: MountOp,
-    /// How error messages refer to a mount that the user chose.
+    /// How error messages refer to the mount. `None` is for built-in mounts.
     name: Option<String>,
 }
 
@@ -95,20 +96,29 @@ impl fmt::Display for Mount {
     }
 }
 
-/// Resolves the definitions after making their paths absolute.
-///
-/// Symlinks are not resolved, so each path appears in the sandbox under the
-/// name the user gave it.
 pub fn resolve(cwd: &Path, definitions: Definitions<PathBuf, BindKind>) -> Vec<Mount> {
-    let definitions = definitions
-        .into_iter()
-        .map(|(path, definition)| (normalize(&cwd.join(path)), definition));
-    definitions::resolve(definitions)
+    resolve_paths(cwd, definitions)
         .into_iter()
         .map(|(path, Definition { entry: kind, name })| {
             Mount::bind_in_place(kind, path).named(name)
         })
         .collect()
+}
+
+/// Resolves definitions whose keys are paths in the sandbox, after making those
+/// paths absolute.
+///
+/// Symlinks are not resolved, so each path appears in the sandbox under the
+/// name the user gave it.
+pub fn resolve_paths<E>(
+    cwd: &Path,
+    definitions: Definitions<PathBuf, E>,
+) -> BTreeMap<PathBuf, Definition<E>> {
+    definitions::resolve(
+        definitions
+            .into_iter()
+            .map(|(path, definition)| (normalize(&cwd.join(path)), definition)),
+    )
 }
 
 /// Leaves one mount per destination and sorts the mounts so that bwrap
@@ -298,13 +308,13 @@ mod tests {
     #[test]
     fn binds_from_different_sources_conflict() {
         let err = arrange_all(&[
-            Mount::bind(BindKind::ReadWrite, "/data/claude", "/home/u/.claude"),
-            Mount::bind_in_place(BindKind::ReadWrite, "/home/u/.claude").named("--rw ../.claude"),
+            Mount::bind(BindKind::ReadWrite, "/tmp/sandbox/etc", "/etc"),
+            Mount::bind_in_place(BindKind::ReadWrite, "/etc").named("--rw /etc"),
         ])
         .unwrap_err();
         assert_eq!(
             err.to_string(),
-            "the built-in mount /home/u/.claude conflicts with --rw ../.claude"
+            "the built-in mount /etc conflicts with --rw /etc"
         );
     }
 

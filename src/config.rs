@@ -17,21 +17,45 @@ struct Settings {
     #[serde(default)]
     mounts: BTreeMap<String, OrFalse<BindKind>>,
     #[serde(default)]
+    state: BTreeMap<String, OrFalse<PathBuf>>,
+    #[serde(default)]
     under: BTreeMap<String, Section>,
 }
 
-/// The settings of an `under."<dir>"` section.
+/// The tables that the top level and an `under."<dir>"` section have in common.
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Section {
     #[serde(default)]
     mounts: BTreeMap<String, OrFalse<BindKind>>,
+    #[serde(default)]
+    state: BTreeMap<String, OrFalse<PathBuf>>,
+}
+
+#[derive(Debug, Default)]
+pub struct Tables {
+    pub mounts: Definitions<PathBuf, BindKind>,
+    pub state: Definitions<PathBuf, PathBuf>,
+}
+
+impl Tables {
+    pub fn extend(&mut self, other: Self) {
+        self.mounts.extend(other.mounts);
+        self.state.extend(other.state);
+    }
 }
 
 #[derive(Debug)]
 struct File {
     path: PathBuf,
     settings: Settings,
+}
+
+impl File {
+    fn parse(path: PathBuf, text: &str) -> Result<Self> {
+        let settings = toml::from_str(text).with_context(|| path.display().to_string())?;
+        Ok(Self { path, settings })
+    }
 }
 
 /// The settings of config files, from the lowest priority to the highest.
@@ -41,6 +65,14 @@ pub struct Config {
 }
 
 impl Config {
+    pub fn load_file(path: PathBuf) -> Result<Self> {
+        let text = fs::read_to_string(&path)
+            .with_context(|| format!("failed to read {}", path.display()))?;
+        Ok(Self {
+            files: vec![File::parse(path, &text)?],
+        })
+    }
+
     /// Reads `config.toml` and then `config.d/*.toml`, sorted by name, in
     /// `dir`. A missing file or directory holds no settings.
     pub fn load(dir: &Path) -> Result<Self> {
@@ -76,32 +108,42 @@ impl Config {
                     return Err(e).with_context(|| format!("failed to read {}", path.display()));
                 }
             };
-            let settings = toml::from_str(&text).with_context(|| path.display().to_string())?;
-            files.push(File { path, settings });
+            files.push(File::parse(path, &text)?);
         }
         Ok(Self { files })
     }
 
-    /// The mounts defined for the project directory `project`. Those of
+    /// The definitions that apply in the project directory `project`. Those of
     /// the top level have the lowest priority, followed by those of each
     /// `under` directory that contains `project`, from the shortest directory
     /// to the longest. The order of the files decides within each of these.
     ///
     /// `project` must be a canonical path. `var` looks up the variables
     /// that the paths refer to.
-    pub fn mounts(
+    pub fn tables(
         self,
         home: &Path,
         project: &Path,
         var: impl Fn(&str) -> Option<OsString>,
-    ) -> Result<Definitions<PathBuf, BindKind>> {
-        let mut top = Vec::new();
-        let mut under: BTreeMap<PathBuf, Definitions<PathBuf, BindKind>> = BTreeMap::new();
+    ) -> Result<Tables> {
+        let mut top = Tables::default();
+        let mut under: BTreeMap<PathBuf, Tables> = BTreeMap::new();
         for File { path, settings } in self.files {
-            top.extend(definitions(&path, "mounts", settings.mounts, home, &var)?);
+            let read = |prefix: &str, section: Section, tables: &mut Tables| -> Result<()> {
+                let mounts = definitions(&path, &format!("{prefix}mounts"), section.mounts);
+                tables.mounts.extend(expand_keys(mounts, home, &var)?);
+                let state = definitions(&path, &format!("{prefix}state"), section.state);
+                tables.state.extend(expand_keys(state, home, &var)?);
+                Ok(())
+            };
+            let top_level = Section {
+                mounts: settings.mounts,
+                state: settings.state,
+            };
+            read("", top_level, &mut top)?;
             for (key, section) in settings.under {
-                let table = format!("under.{key:?}.mounts");
-                let mounts = definitions(&path, &table, section.mounts, home, &var)?;
+                let mut tables = Tables::default();
+                read(&format!("under.{key:?}."), section, &mut tables)?;
                 let dir = expand(&key, home, &var)
                     .and_then(|dir| {
                         if !dir.is_absolute() {
@@ -111,13 +153,15 @@ impl Config {
                     })
                     .with_context(|| format!("{}: under.{key:?}", path.display()))?;
                 if let Some(dir) = dir.filter(|dir| project.starts_with(dir)) {
-                    under.entry(dir).or_default().extend(mounts);
+                    under.entry(dir).or_default().extend(tables);
                 }
             }
         }
         // Every directory in `under` contains `project`, so `Path` order,
         // which compares component by component, is shortest first.
-        top.extend(under.into_values().flatten());
+        for tables in under.into_values() {
+            top.extend(tables);
+        }
         Ok(top)
     }
 }
@@ -126,15 +170,26 @@ fn definitions<E>(
     file: &Path,
     table: &str,
     entries: BTreeMap<String, OrFalse<E>>,
-    home: &Path,
-    var: impl Fn(&str) -> Option<OsString>,
-) -> Result<Definitions<PathBuf, E>> {
+) -> Definitions<String, E> {
     entries
         .into_iter()
         .map(|(key, entry)| {
             let name = format!("{table}.{key:?} in {}", file.display());
-            let path = expand(&key, home, &var).with_context(|| name.clone())?;
-            Ok((path, Definition { entry, name }))
+            (key, Definition { entry, name })
+        })
+        .collect()
+}
+
+fn expand_keys<E>(
+    definitions: Definitions<String, E>,
+    home: &Path,
+    var: impl Fn(&str) -> Option<OsString>,
+) -> Result<Definitions<PathBuf, E>> {
+    definitions
+        .into_iter()
+        .map(|(key, definition)| {
+            let path = expand(&key, home, &var).with_context(|| definition.name.clone())?;
+            Ok((path, definition))
         })
         .collect()
 }
@@ -199,7 +254,8 @@ mod tests {
 
     fn mounts_in_project(dir: &Path, project: &Path) -> Result<Mounts> {
         Ok(Config::load(dir)?
-            .mounts(Path::new(HOME), project, var)?
+            .tables(Path::new(HOME), project, var)?
+            .mounts
             .into_iter()
             .map(|(path, Definition { entry, name })| (path, entry, name))
             .collect())

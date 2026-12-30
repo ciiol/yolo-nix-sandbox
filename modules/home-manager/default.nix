@@ -10,6 +10,7 @@ let
 in
 {
   imports = [
+    ../.
     ./host/git.nix
     ./host/nix.nix
     ./host/time-zone.nix
@@ -21,44 +22,20 @@ in
       type = lib.types.package;
       description = "The yolo package to install.";
     };
-    modules = lib.mkOption {
-      type = lib.types.listOf lib.types.deferredModule;
-      default = [ ];
-      example = lib.literalExpression ''
-        [
-          ./sandbox.nix
-          ({ pkgs, ... }: { environment.systemPackages = [ pkgs.htop ]; })
-        ]
-      '';
-      description = ''
-        NixOS modules to add to the sandbox's system configuration. If one of
-        these modules sets an option that a {option}`programs.yolo.host`
-        integration also sets, disable that integration. Otherwise the result
-        is undefined.
-
-        The sandbox does not boot or activate this system, so systemd services
-        and activation scripts do not run. On each run, yolo also replaces some
-        files in {file}`/etc`, for example {file}`/etc/passwd` and
-        {file}`/etc/hosts`. Options that write a replaced file have no effect.
-      '';
-    };
     settings = lib.mkOption {
       inherit (tomlFormat) type;
       default = { };
       example = lib.literalExpression ''
         {
-          mounts = {
-            "~/.cache/sccache" = "rw";
-            "$XDG_RUNTIME_DIR/pipewire-0" = "rw";
-          };
-          under."~/dev/nix".mounts = {
-            "~/dev" = "ro";
-          };
+          mounts."~/.cache/sccache" = "rw";
+          state."~/.config/tool" = "tool";
+          under."~/dev/nix".mounts."~/dev" = "ro";
         }
       '';
       description = ''
-        Configuration written to {file}`$XDG_CONFIG_HOME/yolo/config.toml`.
-        With the default, no file is written. Yolo also reads the `*.toml`
+        The content of {file}`$XDG_CONFIG_HOME/yolo/config.toml`. An entry
+        replaces the whole entry with the same name in the configuration that
+        yolo comes with, and `false` disables it. Yolo also reads the `*.toml`
         files in {file}`$XDG_CONFIG_HOME/yolo/config.d/`, where hand-written
         settings go.
       '';

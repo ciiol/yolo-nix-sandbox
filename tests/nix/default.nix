@@ -41,6 +41,11 @@ let
   };
 in
 {
+  testDefaultPackageHasTheBaseConfigOfTheFlakePackage = {
+    expr = (homeConfig { }).programs.yolo.package.sandboxEnv.SANDBOX_BASE_CONFIG;
+    expected = self.packages.${system}.default.sandboxEnv.SANDBOX_BASE_CONFIG;
+  };
+
   testOnlyNonEmptySettingsWriteConfigFile = {
     expr =
       map

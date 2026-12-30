@@ -10,10 +10,11 @@ use anyhow::{Context, Result, bail};
 use nix::unistd::{Group, User, getgid, getuid};
 
 use crate::bwrap;
-use crate::config::Config;
+use crate::config::{Config, Tables};
 use crate::definitions::Definitions;
 use crate::etc;
 use crate::mounts::{self, BindKind, Mount, MountOp};
+use crate::state;
 use crate::uid;
 
 fn parse_required_env_path(name: &str, value: Option<OsString>) -> Result<PathBuf> {
@@ -210,7 +211,6 @@ struct SandboxContext {
     pwd: PathBuf,
     etc_dir: PathBuf,
     home_dir: PathBuf,
-    data_dir: PathBuf,
     profile: PathBuf,
     entrypoint: PathBuf,
     usrbinenv: Option<PathBuf>,
@@ -224,41 +224,6 @@ impl SandboxContext {
     fn xdg_runtime_dir(&self) -> PathBuf {
         PathBuf::from(format!("/run/user/{}", self.uid))
     }
-}
-
-/// Data dir subdirectories bound read-write at these paths under the sandbox home.
-const STATE_DIRS: [(&str, &str); 11] = [
-    ("claude", ".claude"),
-    ("codex", ".codex"),
-    ("pi", ".pi"),
-    ("ralphex", ".config/ralphex"),
-    ("gh", ".config/gh"),
-    ("git", ".config/git"),
-    ("revdiff", ".config/revdiff"),
-    ("revmux", ".config/revmux"),
-    ("sops-age", ".config/sops/age"),
-    ("ssh", ".ssh"),
-    ("containers", ".local/share/containers"),
-];
-
-/// Creates the persistent state that `persistent_state_mounts` binds from,
-/// keeping whatever already exists.
-fn prepare_data_dir(data_dir: &Path) -> Result<()> {
-    for (subdir, _) in STATE_DIRS {
-        fs::create_dir_all(data_dir.join(subdir))
-            .with_context(|| format!("failed to create data dir: {subdir}"))?;
-    }
-    Ok(())
-}
-
-fn persistent_state_mounts(home: &Path, data_dir: &Path) -> impl Iterator<Item = Mount> {
-    STATE_DIRS.iter().map(|(subdir, target)| {
-        Mount::bind(
-            BindKind::ReadWrite,
-            data_dir.join(subdir),
-            home.join(target),
-        )
-    })
 }
 
 fn sandbox_mounts(
@@ -286,7 +251,6 @@ fn sandbox_mounts(
         mounts.push(Mount::new("/bin/sh", MountOp::Symlink { target }));
     }
     mounts.extend(optional_mounts);
-    mounts.extend(persistent_state_mounts(&ctx.home, &ctx.data_dir));
     mounts.push(
         Mount::bind_in_place(BindKind::ReadWrite, &ctx.pwd)
             .named(format!("the project directory {}", ctx.pwd.display())),
@@ -379,6 +343,7 @@ pub fn run(
     let profile = sandbox_env_path("SANDBOX_PROFILE")?;
     let etc_source = sandbox_env_path("SANDBOX_ETC")?;
     let entrypoint = sandbox_env_path("SANDBOX_ENTRYPOINT")?;
+    let base_config = sandbox_env_path("SANDBOX_BASE_CONFIG")?;
 
     let account = current_account()?;
     let pwd = env::current_dir().context("failed to get current directory")?;
@@ -389,12 +354,15 @@ pub fn run(
             pwd.display()
         );
     }
-    let config = Config::load(
-        &xdg_base_dir(env::var_os("XDG_CONFIG_HOME"), &account.home, ".config").join("yolo"),
-    )?;
-    let mut mounts = config.mounts(&account.home, &pwd, |name| env::var_os(name))?;
-    mounts.extend(cli_mounts);
-    let extra_mounts = mounts::resolve(&pwd, mounts);
+    let config_dir =
+        xdg_base_dir(env::var_os("XDG_CONFIG_HOME"), &account.home, ".config").join("yolo");
+    let mut tables = Tables::default();
+    for config in [Config::load_file(base_config)?, Config::load(&config_dir)?] {
+        tables.extend(config.tables(&account.home, &pwd, |name| env::var_os(name))?);
+    }
+    tables.mounts.extend(cli_mounts);
+    let mut extra_mounts = mounts::resolve(&pwd, tables.mounts);
+    let states = state::resolve(&pwd, tables.state)?;
 
     let tmpdir = SandboxTempDir::new()?;
 
@@ -412,7 +380,10 @@ pub fn run(
 
     let data_dir =
         xdg_base_dir(env::var_os("XDG_DATA_HOME"), &account.home, ".local/share").join("yolo");
-    prepare_data_dir(&data_dir)?;
+    for state in states {
+        state.create(&data_dir)?;
+        extra_mounts.push(state.into_mount(&data_dir));
+    }
 
     let use_direnv = detect_direnv(&pwd);
     let wide_uid_config = uid::detect_wide_uid_support();
@@ -442,7 +413,6 @@ pub fn run(
         pwd,
         etc_dir,
         home_dir,
-        data_dir,
         profile,
         entrypoint,
         usrbinenv,
@@ -474,7 +444,6 @@ mod tests {
             pwd: PathBuf::from("/home/testuser/project"),
             etc_dir: PathBuf::from("/tmp/sandbox/etc"),
             home_dir: PathBuf::from("/tmp/sandbox/home"),
-            data_dir: PathBuf::from("/tmp/sandbox/data"),
             profile: PathBuf::from("/nix/store/fake-profile"),
             entrypoint: PathBuf::from("/nix/store/fake-entrypoint/bin/sandbox-entrypoint"),
             usrbinenv: None,
@@ -605,59 +574,6 @@ mod tests {
         assert!(has_pair(&args, "--chdir", &ctx.pwd));
         assert!(has_triple(&args, "--bind", "/tmp/sandbox/home", &ctx.home));
         assert!(has_triple(&args, "--setenv", "HOME", &ctx.home));
-        assert!(has_triple(
-            &args,
-            "--bind",
-            "/tmp/sandbox/data/claude",
-            ctx.home.join(".claude")
-        ));
-    }
-
-    #[test]
-    fn mounts_data_dir() {
-        let expected = [
-            ("claude", ".claude"),
-            ("codex", ".codex"),
-            ("pi", ".pi"),
-            ("ralphex", ".config/ralphex"),
-            ("gh", ".config/gh"),
-            ("git", ".config/git"),
-            ("revdiff", ".config/revdiff"),
-            ("revmux", ".config/revmux"),
-            ("sops-age", ".config/sops/age"),
-            ("ssh", ".ssh"),
-            ("containers", ".local/share/containers"),
-        ]
-        .map(|(subdir, target)| {
-            Mount::bind(
-                BindKind::ReadWrite,
-                Path::new("/tmp/sandbox/data").join(subdir),
-                Path::new("/home/testuser").join(target),
-            )
-        });
-        assert_has_mounts(&default_mounts(&test_ctx()), expected);
-    }
-
-    #[test]
-    fn prepare_data_dir_creates_every_mount_source() {
-        let data_dir = tempfile::tempdir().unwrap();
-        prepare_data_dir(data_dir.path()).unwrap();
-        for mount in persistent_state_mounts(Path::new("/home/testuser"), data_dir.path()) {
-            let MountOp::Bind { src, .. } = &mount.op else {
-                panic!("{mount} is not a bind");
-            };
-            assert!(src.exists(), "missing mount source {}", src.display());
-        }
-    }
-
-    #[test]
-    fn prepare_data_dir_keeps_existing_state() {
-        let data_dir = tempfile::tempdir().unwrap();
-        prepare_data_dir(data_dir.path()).unwrap();
-        let known_hosts = data_dir.path().join("ssh/known_hosts");
-        fs::write(&known_hosts, "host key\n").unwrap();
-        prepare_data_dir(data_dir.path()).unwrap();
-        assert_eq!(fs::read_to_string(&known_hosts).unwrap(), "host key\n");
     }
 
     #[test]

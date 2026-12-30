@@ -68,18 +68,19 @@
               doCheck = false;
             }
           );
-          mkYolo =
-            {
-              modules ? [ ],
-            }:
+          wrapYolo =
+            { modules, baseConfig, ... }:
             let
-              inherit (import ./sandbox { inherit nixpkgs system modules; }) config env;
+              sandbox = import ./sandbox { inherit nixpkgs system modules; };
+              env = sandbox.env // {
+                SANDBOX_BASE_CONFIG = "${(pkgs.formats.toml { }).generate "yolo-base-config.toml" baseConfig}";
+              };
             in
             pkgs.runCommand "yolo-${yolo-unwrapped.version}"
               {
                 nativeBuildInputs = [ pkgs.makeWrapper ];
                 passthru = {
-                  sandboxConfig = config;
+                  sandboxConfig = sandbox.config;
                   sandboxEnv = env;
                 };
                 meta = {
@@ -100,12 +101,22 @@
                       pkgs.util-linux
                     ]
                   } \
-                  --set SANDBOX_PROFILE "${env.SANDBOX_PROFILE}" \
-                  --set SANDBOX_ETC "${env.SANDBOX_ETC}" \
-                  --set SANDBOX_ENTRYPOINT "${env.SANDBOX_ENTRYPOINT}" \
-                  --set SANDBOX_USRBINENV "${env.SANDBOX_USRBINENV}" \
-                  --set SANDBOX_BINSH "${env.SANDBOX_BINSH}"
+                  ${pkgs.lib.concatMapAttrsStringSep " " (
+                    name: value: "--set ${name} ${pkgs.lib.escapeShellArg value}"
+                  ) env}
               '';
+          mkYolo =
+            {
+              modules ? [ ],
+            }:
+            wrapYolo
+              (pkgs.lib.evalModules {
+                specialArgs = { inherit pkgs; };
+                modules = [
+                  ./modules
+                  { programs.yolo = { inherit modules; }; }
+                ];
+              }).config.programs.yolo;
         in
         {
           inherit
@@ -113,6 +124,7 @@
             craneLib
             commonArgs
             cargoArtifacts
+            wrapYolo
             mkYolo
             ;
         }
@@ -190,9 +202,7 @@
         {
           imports = [ ./modules/home-manager ];
           programs.yolo.package = lib.mkDefault (
-            perSystem.${pkgs.stdenv.hostPlatform.system}.mkYolo {
-              inherit (config.programs.yolo) modules;
-            }
+            perSystem.${pkgs.stdenv.hostPlatform.system}.wrapYolo config.programs.yolo
           );
         };
     };
