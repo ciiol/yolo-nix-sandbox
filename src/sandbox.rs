@@ -250,11 +250,7 @@ fn prepare_data_dir(data_dir: &Path) -> Result<()> {
             .with_context(|| format!("failed to create data dir: {subdir}"))?;
     }
 
-    for file in [
-        "ssh/known_hosts",
-        "ssh/allowed_signers",
-        "claude/.claude.json",
-    ] {
+    for file in ["ssh/known_hosts", "ssh/allowed_signers"] {
         let path = data_dir.join(file);
         if !path.exists() {
             fs::write(&path, "").with_context(|| format!("failed to touch {file}"))?;
@@ -448,9 +444,6 @@ pub fn run(cli_mounts: Vec<MountRequest>, command: Vec<OsString>) -> Result<Exit
     let data_dir =
         xdg_base_dir(env::var_os("XDG_DATA_HOME"), &account.home, ".local/share").join("yolo");
     prepare_data_dir(&data_dir)?;
-
-    std::os::unix::fs::symlink(".claude/.claude.json", home_dir.join(".claude.json"))
-        .context("failed to create .claude.json symlink")?;
 
     let use_direnv = detect_direnv(&pwd);
     let wide_uid_config = uid::detect_wide_uid_support();

@@ -19,3 +19,8 @@ def test_ssh_dir_is_read_only_except_its_writable_files(yolo, home_path):
     result = yolo("touch", ssh / "new", check=False)
     assert result.returncode != 0, "~/.ssh should be read-only"
     assert "Read-only file system" in result.stderr, result.stderr
+
+
+def test_claude_user_config_persists(yolo):
+    yolo("claude", "mcp", "add", "--scope", "user", "marker", "true")
+    yolo("claude", "mcp", "get", "marker")

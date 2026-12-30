@@ -32,6 +32,10 @@ in
   config = {
     nixpkgs.config.allowUnfreePredicate = pkg: builtins.elem (lib.getName pkg) [ "claude-code" ];
 
+    # By default Claude Code keeps .claude.json in the home directory, outside
+    # the persistent ~/.claude.
+    environment.variables.CLAUDE_CONFIG_DIR = "$HOME/.claude";
+
     environment.systemPackages = [
       (if cfg.plugins != [ ] then wrappedClaude else pkgs.claude-code)
     ];
