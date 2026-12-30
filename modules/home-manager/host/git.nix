@@ -4,8 +4,7 @@ let
   hmGit = config.programs.git;
   # Home Manager renders list-form settings (26.05+) after iniContent instead
   # of merging them into it, so their values override iniContent's. The
-  # settings option only exists since 25.11, and iniContent has no value while
-  # programs.git is disabled.
+  # settings option only exists since 25.11.
   hmGitFragments = lib.optionals hmGit.enable (
     [ hmGit.iniContent ] ++ lib.optionals (lib.isList (hmGit.settings or { })) hmGit.settings
   );
