@@ -1,6 +1,7 @@
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
+use std::process::Command;
 
 use nix::unistd::{User, getgid, getuid};
 
@@ -87,6 +88,18 @@ pub fn detect_wide_uid_support() -> Option<WideUidConfig> {
         uid_range,
         gid_range,
     })
+}
+
+pub fn remove_dir_all_command(dir: &Path, wide_uid: Option<&WideUidConfig>) -> Command {
+    let map = |range: &SubIdRange| format!("1:{}:{}", range.start, range.count);
+    let mut cmd = Command::new("unshare");
+    cmd.arg("--map-root-user");
+    if let Some(config) = wide_uid {
+        cmd.args(["--map-users", &map(&config.uid_range)])
+            .args(["--map-groups", &map(&config.gid_range)]);
+    }
+    cmd.args(["--", "rm", "-rf", "--"]).arg(dir);
+    cmd
 }
 
 #[cfg(test)]

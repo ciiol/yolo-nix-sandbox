@@ -2,7 +2,6 @@ use std::env;
 use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{ExitStatus, Stdio};
 
@@ -15,7 +14,7 @@ use crate::definitions::Definitions;
 use crate::etc;
 use crate::mounts::{self, BindKind, Mount, MountOp};
 use crate::state;
-use crate::uid;
+use crate::uid::{self, WideUidConfig};
 
 fn parse_required_env_path(name: &str, value: Option<OsString>) -> Result<PathBuf> {
     let val = value.with_context(|| format!("{name} env var is not set"))?;
@@ -47,18 +46,20 @@ fn xdg_base_dir(value: Option<OsString>, home: &Path, default: &str) -> PathBuf 
 }
 
 /// Holds the sandbox's /etc and home. Processes in the sandbox can leave
-/// directories without owner write permission, which `remove_dir_all`
-/// cannot empty, so drop restores owner permissions first.
+/// directories that `remove_dir_all` cannot empty: without owner permissions,
+/// or owned by the subordinate IDs of a container's users. Root in a user
+/// namespace that maps those IDs can remove both.
 struct SandboxTempDir {
     path: PathBuf,
+    wide_uid: Option<WideUidConfig>,
 }
 
 impl SandboxTempDir {
-    fn new() -> Result<Self> {
+    fn new(wide_uid: Option<WideUidConfig>) -> Result<Self> {
         let path = tempfile::tempdir()
             .context("failed to create temp directory")?
             .keep();
-        Ok(Self { path })
+        Ok(Self { path, wide_uid })
     }
 
     fn path(&self) -> &Path {
@@ -66,32 +67,11 @@ impl SandboxTempDir {
     }
 }
 
-fn chmod_recursive_writable(path: &Path) {
-    let Ok(metadata) = fs::symlink_metadata(path) else {
-        return;
-    };
-    if metadata.is_symlink() {
-        return;
-    }
-    let _ = fs::set_permissions(
-        path,
-        fs::Permissions::from_mode(metadata.permissions().mode() | 0o700),
-    );
-    if !metadata.is_dir() {
-        return;
-    }
-    let Ok(entries) = fs::read_dir(path) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        chmod_recursive_writable(&entry.path());
-    }
-}
-
 impl Drop for SandboxTempDir {
     fn drop(&mut self) {
-        chmod_recursive_writable(&self.path);
-        let _ = fs::remove_dir_all(&self.path);
+        if fs::remove_dir_all(&self.path).is_err() {
+            let _ = uid::remove_dir_all_command(&self.path, self.wide_uid.as_ref()).status();
+        }
     }
 }
 
@@ -383,7 +363,8 @@ pub fn run(
     let mut extra_mounts = mounts::resolve(&pwd, mounts);
     let states = state::resolve(&pwd, state)?;
 
-    let tmpdir = SandboxTempDir::new()?;
+    let wide_uid_config = uid::detect_wide_uid_support();
+    let tmpdir = SandboxTempDir::new(wide_uid_config.clone())?;
 
     let etc_dir = tmpdir.path().join("etc");
     fs::create_dir(&etc_dir).context("failed to create etc dir")?;
@@ -405,7 +386,6 @@ pub fn run(
     }
 
     let use_direnv = detect_direnv(&pwd);
-    let wide_uid_config = uid::detect_wide_uid_support();
 
     if let Some(config) = &wide_uid_config {
         fs::write(
@@ -453,6 +433,8 @@ pub fn run(
 
 #[cfg(test)]
 mod tests {
+    use std::os::unix::fs::PermissionsExt;
+
     use super::*;
 
     fn test_ctx() -> SandboxContext {
@@ -807,10 +789,9 @@ mod tests {
     fn tempdir_cleanup_on_drop() {
         let path;
         {
-            let tmp = SandboxTempDir::new().unwrap();
+            let tmp = SandboxTempDir::new(None).unwrap();
             path = tmp.path().to_path_buf();
             assert!(path.exists());
-            // Create a restricted subdirectory to test chmod behavior
             let inner = path.join("restricted");
             fs::create_dir(&inner).unwrap();
             fs::set_permissions(&inner, fs::Permissions::from_mode(0o000)).unwrap();

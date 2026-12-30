@@ -78,3 +78,19 @@ def test_podman_uid_mappings(yolo, requires_wide_uid):
     assert uid_total + 1 == sandbox_uid_total, (
         f"podman uid_total + 1 ({uid_total}) != sandbox uid_map total ({sandbox_uid_total})"
     )
+
+
+def test_files_of_container_users_are_removed_with_the_sandbox_home(
+    yolo, requires_wide_uid, sandbox_env, tmp_path
+):
+    tmpdir = tmp_path / "tmp"
+    tmpdir.mkdir()
+    yolo(
+        "podman",
+        "unshare",
+        "bash",
+        "-c",
+        "mkdir ~/dir && touch ~/dir/file && chown -R 33:33 ~/dir",
+        env=sandbox_env | {"TMPDIR": str(tmpdir)},
+    )
+    assert list(tmpdir.iterdir()) == []

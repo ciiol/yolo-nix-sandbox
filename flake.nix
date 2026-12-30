@@ -150,6 +150,7 @@
         system:
         let
           inherit (perSystem.${system})
+            pkgs
             craneLib
             commonArgs
             cargoArtifacts
@@ -158,7 +159,13 @@
         {
           formatting = (treefmtEval nixpkgs.legacyPackages.${system}).config.build.check self;
           yolo = self.packages.${system}.default;
-          yolo-test = craneLib.cargoTest (commonArgs // { inherit cargoArtifacts; });
+          yolo-test = craneLib.cargoTest (
+            commonArgs
+            // {
+              inherit cargoArtifacts;
+              nativeCheckInputs = [ pkgs.util-linux ];
+            }
+          );
           yolo-clippy = craneLib.cargoClippy (
             commonArgs
             // {
