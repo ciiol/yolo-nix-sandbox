@@ -5,22 +5,10 @@
 }:
 let
   pkgs = nixpkgs.legacyPackages.${system};
-  overlay = final: _prev: {
-    ralphex = final.callPackage ./pkgs/ralphex.nix { };
-    ralphex-plugin = final.callPackage ./pkgs/ralphex-plugin.nix { };
-    revdiff = final.callPackage ./pkgs/revdiff.nix { };
-    revdiff-plugin = final.callPackage ./pkgs/revdiff-plugin.nix { };
-    revmux = final.callPackage ./pkgs/revmux.nix { };
-    revmux-plugin = final.callPackage ./pkgs/revmux-plugin.nix { };
-  };
   nixos = nixpkgs.lib.nixosSystem {
     modules = [
-      {
-        nixpkgs.hostPlatform = system;
-        nixpkgs.overlays = [ overlay ];
-      }
+      { nixpkgs.hostPlatform = system; }
       ./modules/claude-code.nix
-      ./modules/pi.nix
       ./configuration.nix
     ]
     ++ modules;

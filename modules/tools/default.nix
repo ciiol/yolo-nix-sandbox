@@ -13,10 +13,6 @@ in
   imports = [
     ./claude-code.nix
     ./codex.nix
-    ./pi.nix
-    ./ralphex.nix
-    ./revdiff.nix
-    ./revmux.nix
   ];
 
   options.programs.yolo.tools = {
@@ -30,9 +26,5 @@ in
     };
     claude-code.enable = toggle "Claude Code";
     codex.enable = toggle "Codex";
-    pi-coding-agent.enable = toggle "pi-coding-agent";
-    ralphex.enable = toggle "ralphex";
-    revdiff.enable = toggle "revdiff";
-    revmux.enable = toggle "revmux";
   };
 }

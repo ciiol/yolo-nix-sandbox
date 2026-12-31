@@ -2,7 +2,7 @@
 
 import pytest
 
-SUBCOMMANDS = ["claude", "codex", "ralphex", "pi"]
+SUBCOMMANDS = ["claude", "codex"]
 
 
 @pytest.mark.parametrize("tool", SUBCOMMANDS)

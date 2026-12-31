@@ -74,8 +74,6 @@
       gnupatch
       gh
       openssh
-      age
-      sops
       gnutar
       gzip
       xz
@@ -85,8 +83,6 @@
       procps
       wget
       dnsutils
-      sqlite
-      postgresql
       podman-compose
       uv
       (python3.withPackages (

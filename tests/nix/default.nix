@@ -72,7 +72,7 @@ in
             {
               programs.yolo.tools = {
                 enable = false;
-                ralphex.enable = true;
+                claude-code.enable = true;
               };
             }
           ];
@@ -84,12 +84,12 @@ in
     {
       expr = {
         commands = lib.attrNames programs.yolo.baseConfig.commands;
-        hasRalphex = lib.elem "ralphex" packages;
+        hasClaudeCode = lib.elem "claude-code" packages;
         hasCodex = lib.elem "codex" packages;
       };
       expected = {
-        commands = [ "ralphex" ];
-        hasRalphex = true;
+        commands = [ "claude" ];
+        hasClaudeCode = true;
         hasCodex = false;
       };
     };
