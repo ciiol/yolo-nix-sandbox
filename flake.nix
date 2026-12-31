@@ -105,18 +105,6 @@
                     name: value: "--set ${name} ${pkgs.lib.escapeShellArg value}"
                   ) env}
               '';
-          mkYolo =
-            {
-              modules ? [ ],
-            }:
-            wrapYolo
-              (pkgs.lib.evalModules {
-                specialArgs = { inherit pkgs; };
-                modules = [
-                  ./modules
-                  { programs.yolo = { inherit modules; }; }
-                ];
-              }).config.programs.yolo;
         in
         {
           inherit
@@ -125,7 +113,6 @@
             commonArgs
             cargoArtifacts
             wrapYolo
-            mkYolo
             ;
         }
       );
@@ -136,10 +123,14 @@
           system,
           modules ? [ ],
         }:
-        perSystem.${system}.mkYolo { inherit modules; };
+        perSystem.${system}.wrapYolo
+          (nixpkgs.lib.evalModules {
+            specialArgs = { inherit (perSystem.${system}) pkgs; };
+            modules = [ ./modules ] ++ modules;
+          }).config.programs.yolo;
 
       packages = forAllSystems (system: {
-        default = perSystem.${system}.mkYolo { };
+        default = self.lib.mkYolo { inherit system; };
       });
 
       formatter = forAllSystems (

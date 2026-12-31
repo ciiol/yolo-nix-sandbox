@@ -94,6 +94,18 @@ in
       };
     };
 
+  testMkYoloTakesYoloModules = {
+    expr =
+      let
+        yolo = self.lib.mkYolo {
+          inherit system;
+          modules = [ { programs.yolo.tools.codex.enable = false; } ];
+        };
+      in
+      lib.elem "codex" (map lib.getName yolo.sandboxConfig.environment.systemPackages);
+    expected = false;
+  };
+
   testDisabledStateKeepsOnlyExplicitOnes =
     let
       inherit
