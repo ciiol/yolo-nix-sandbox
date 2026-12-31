@@ -85,23 +85,7 @@
       dnsutils
       podman-compose
       uv
-      (python3.withPackages (
-        ps: with ps; [
-          numpy
-          pandas
-          scipy
-          matplotlib
-          requests
-          beautifulsoup4
-          lxml
-          scikit-learn
-          sympy
-          pillow
-          openpyxl
-          pyyaml
-          httpx
-        ]
-      ))
+      python3
     ];
   };
 
