@@ -6,7 +6,9 @@
 }:
 let
   cfg = config.programs.claude-code;
-  pluginArgs = lib.concatMapStringsSep " " (p: "--plugin-dir ${p}") cfg.plugins;
+  pluginArgs = lib.concatMapStringsSep " " (
+    p: "--plugin-dir ${lib.escapeShellArg "${p}"}"
+  ) cfg.plugins;
   wrappedClaude = pkgs.symlinkJoin {
     name = "claude-code";
     paths = [ pkgs.claude-code ];
@@ -24,7 +26,7 @@ in
   options.programs.claude-code = {
     enable = lib.mkEnableOption "Claude Code";
     plugins = lib.mkOption {
-      type = lib.types.listOf lib.types.package;
+      type = lib.types.listOf lib.types.path;
       default = [ ];
       description = "Plugin directories to pass to claude via --plugin-dir";
     };
