@@ -38,6 +38,7 @@ let
     inherit (config.time) timeZone;
     hasPlatforms = config.nix.settings ? extra-platforms;
     hasIdentity = lib.any (fragment: fragment ? user) config.programs.git.config;
+    hasJujutsuConfig = config.environment.etc ? "jj/config.toml";
   };
 in
 {
@@ -225,6 +226,32 @@ in
     };
   };
 
+  testJujutsuCarriesOnlyIdentityByDefault = {
+    expr =
+      lib.importTOML
+        (sandboxConfig {
+          modules = [
+            {
+              programs.jujutsu = {
+                enable = true;
+                settings = {
+                  user = {
+                    name = "Jane";
+                    email = "jane@example.com";
+                  };
+                  signing.key = "~/.ssh/id_ed25519";
+                  ui.editor = "vim";
+                };
+              };
+            }
+          ];
+        }).environment.etc."jj/config.toml".source;
+    expected.user = {
+      name = "Jane";
+      email = "jane@example.com";
+    };
+  };
+
   testNixSettingsReplaceSandboxDefaults = {
     expr =
       let
@@ -294,6 +321,7 @@ in
       timeZone = null;
       hasPlatforms = false;
       hasIdentity = false;
+      hasJujutsuConfig = false;
     };
   };
 
@@ -302,6 +330,10 @@ in
       modules = [
         {
           programs.git = {
+            enable = true;
+            settings.user.name = "Jane";
+          };
+          programs.jujutsu = {
             enable = true;
             settings.user.name = "Jane";
           };
@@ -320,6 +352,7 @@ in
       timeZone = "Europe/Berlin";
       hasPlatforms = false;
       hasIdentity = false;
+      hasJujutsuConfig = false;
     };
   };
 }

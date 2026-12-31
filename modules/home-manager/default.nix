@@ -12,6 +12,7 @@ in
   imports = [
     ../.
     ./host/git.nix
+    ./host/jujutsu.nix
     ./host/nix.nix
     ./host/time-zone.nix
   ];
